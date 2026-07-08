@@ -9,9 +9,11 @@
   ENT     企业       GOV  政府
   KAP     资本账户(储蓄-投资)    ROW  国外
 
-流量来源: IO表(生产/要素/消费/税/进出口) + 城乡拆分(satellite) +
-          居民可支配收入总量(年鉴2023) 。机构间转移无资金流量表 →
-          用"净转移"残差列平衡并明示(企业留存→资本账户, 政府/企业→居民净转移)。
+流量来源(v3): IO表(生产/要素/消费/税/进出口) + 城乡拆分(satellite) +
+  资金流量表(非金融交易2022, 名义GDP缩放到2023; fof.py): 财产收入/所得税/
+  社保缴款/社保福利/社会补助的机构间真实流量 +
+  城乡收入来源构成(2023年鉴6-25/6-31): 财产/转移/税负的城乡分配权重。
+  年鉴文件缺失时回退到可支配收入总量残差闭合。
 
 SAM乘数: 内生{生产, LAB, CAP, HH_U, HH_R, ENT}, 外生{GOV, KAP, ROW},
   M = (I − S̃)^{-1}, S̃=内生块支出份额矩阵。Type II 的推广, 多了资本→企业→居民回路。
@@ -45,32 +47,60 @@ def build_sam(io):
     S[iR, iLR] = S[iLR, :n].sum()
     S[iE, iC] = S[iC, :n].sum()                          # 资本收入全部先归企业
 
-    # --- 机构收入校准: 居民可支配收入总量 → 净转移(ENT/GOV→HH)---
-    y_u = POP_URBAN * INC_URBAN * 1e4
-    y_r = POP_RURAL * INC_RURAL * 1e4
-    # 毛收入>可支配 → 差额为直接税/社保净缴纳(居民→政府);
-    # 毛收入<可支配 → 差额为净转移收入(企业/政府→居民, 对半近似)。无资金流量表, 明示近似。
-    tax_u = max(S[iU, iLU] - y_u, 0.0)
-    tax_r = max(S[iR, iLR] - y_r, 0.0)
-    tr_u = max(y_u - S[iU, iLU], 0.0)
-    tr_r = max(y_r - S[iR, iLR], 0.0)
+    # --- 机构块: 资金流量表(非金融交易2022, 缩放2023) + 城乡收入来源构成(2023) ---
+    # 回退: 文件缺失时用可支配收入总量残差闭合(旧法)。
     ent_inc = S[iE, iC]
-    S[iG, iU], S[iG, iR] = tax_u, tax_r
-    S[iU, iE], S[iU, iG] = tr_u / 2, tr_u / 2
-    S[iR, iE], S[iR, iG] = tr_r / 2, tr_r / 2
+    try:
+        from fof import load_fof, income_sources_2023
+        fof = load_fof()
+        inc = income_sources_2023()
+        W = 1e4                                          # 亿元→万元
+        pop_u, pop_r = POP_URBAN, POP_RURAL
+        tot = lambda k, cw: {kk: inc[kk][k] * (pop_u if kk == 'urban' else pop_r)
+                             for kk in ('urban', 'rural')}
+        # 城乡分配权重(按收入来源总量)
+        prop_t = {k: inc[k]['property'] * (pop_u if k == 'urban' else pop_r) for k in inc}
+        trans_t = {k: inc[k]['transfer'] * (pop_u if k == 'urban' else pop_r) for k in inc}
+        wage_t = {k: inc[k]['wage'] * (pop_u if k == 'urban' else pop_r) for k in inc}
+        wsh = lambda d: d['urban'] / (d['urban'] + d['rural'])
+        # 1) 财产收入: 企业→居民(利息+红利+其他, FOF住户来源)
+        prop_hh = fof['财产收入']['HH'][1] * W
+        S[iU, iE] += prop_hh * wsh(prop_t)
+        S[iR, iE] += prop_hh * (1 - wsh(prop_t))
+        # 2) 转移收入: 政府→居民(社保福利+社会补助+其他经常转移中归居民部分)
+        tr_hh = (fof['社会保险福利']['HH'][1] + fof['社会补助']['HH'][1]) * W
+        S[iU, iG] += tr_hh * wsh(trans_t)
+        S[iR, iG] += tr_hh * (1 - wsh(trans_t))
+        # 3) 居民直接税+社保缴款 → 政府(按工资性收入总量分城乡)
+        tax_hh = (fof['所得税、财产税']['HH'][0] + fof['社会保险缴款']['HH'][0]) * W
+        S[iG, iU] += tax_hh * wsh(wage_t)
+        S[iG, iR] += tax_hh * (1 - wsh(wage_t))
+        # 4) 企业直接税 → 政府(FOF所得税国内合计−住户部分)
+        tax_ent = (fof['所得税、财产税']['GOV'][1] - fof['所得税、财产税']['HH'][0]) * W
+        S[iG, iE] += max(tax_ent, 0.0)
+        meta_src = 'fof2022_scaled'
+    except Exception:
+        y_u0 = POP_URBAN * INC_URBAN * 1e4
+        y_r0 = POP_RURAL * INC_RURAL * 1e4
+        S[iG, iU] = max(S[iU, iLU] - y_u0, 0.0)
+        S[iG, iR] = max(S[iR, iLR] - y_r0, 0.0)
+        S[iU, iE] = S[iU, iG] = max(y_u0 - S[iU, iLU], 0.0) / 2
+        S[iR, iE] = S[iR, iG] = max(y_r0 - S[iR, iLR], 0.0) / 2
+        meta_src = 'residual_fallback'
 
     # --- 机构支出 ---
+    y_u = S[iU, :].sum() - S[iG, iU]                     # 城镇可支配=毛收入−直接税
+    y_r = S[iR, :].sum() - S[iG, iR]
     S[:n, iU] = io.F['FU102']                            # 城镇消费
     S[:n, iR] = io.F['FU101']                            # 农村消费
     if io.F_imp:
         S[iW, iU] = io.F_imp.get('FU102', np.zeros(n)).sum()
         S[iW, iR] = io.F_imp.get('FU101', np.zeros(n)).sum()
-    S[iK, iU] = y_u - S[:n, iU].sum() - S[iW, iU]        # 居民储蓄
+    S[iK, iU] = y_u - S[:n, iU].sum() - S[iW, iU]        # 居民储蓄(残差)
     S[iK, iR] = y_r - S[:n, iR].sum() - S[iW, iR]
     S[:n, iG] = io.F['FU103']                            # 政府消费
-    S[iK, iE] = ent_inc - S[iU, iE] - S[iR, iE]          # 企业留存→资本账户
-    # 政府: 收入=生产税+居民直接税, 支出=消费+转移+储蓄(残差)
-    gov_inc = S[iG, :n].sum() + S[iG, iU] + S[iG, iR]
+    S[iK, iE] = ent_inc - S[iU, iE] - S[iR, iE] - S[iG, iE]  # 企业留存→资本账户
+    gov_inc = S[iG, :].sum()
     gov_out = S[:n, iG].sum() + S[iU, iG] + S[iR, iG]
     S[iK, iG] = gov_inc - gov_out                        # 政府储蓄(可为负)
 
