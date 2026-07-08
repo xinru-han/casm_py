@@ -8,8 +8,10 @@
 |---|---|
 | `valuechain.py` | 核心库：环节分组(11环节)、food dollar、分品种画像、消费端农户份额、组间对比 |
 | `run_valuechain.py` | 主流程：`python3 run_valuechain.py` → output/*.csv + 终端AFS摘要 |
-| `构建方法与数据.md` | **完整技术文档**：五层构建流程、全部数据源、公式、参数表、校验体系、局限、复现指南 |
+| `technical_report_zh.md` / `technical_report_en.md` | **完整技术报告（中/英）**：定位、数据、五层构建理论、指标层公式、结果、校验、局限、复现 |
+| `构建方法与数据.md` | 完整技术文档（方法卷）：五层构建流程、全部数据源、公式、参数表、校验体系、局限、复现指南 |
 | `价值链核算报告.md` | 结果报告（方法、四张主表、发现、局限、扩展接口） |
+| `研究说明.md` | 方法卷+结果卷合订研究说明（v1.2） |
 | `output/food_dollar.csv` | FAH/FAFH/合计 × 宽窄口径 × 11环节份额 |
 | `output/commodity_chains.csv` | 17个农业部门：乘数/富民系数/就业/前后向关联/APL/去向结构 |
 | `output/farm_share_by_product.csv` | 30个食物最终产品的农户份额（生产者/消费者价格双口径） |
