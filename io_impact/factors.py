@@ -65,7 +65,11 @@ def _edu_dist(path):
 
 
 def skill_by_class():
-    """{2位行业码: {low, medium, high}} 教育构成(间接近似)。"""
+    """{2位行业码: {low,medium,high}}: 官方门类口径(年鉴1-38)优先, 缺失回退间接法。"""
+    try:
+        return skill_by_class_official()
+    except Exception:
+        pass
     from census_emp import load_census, ALIAS_TO_B01
     edu = {loc: _edu_dist(f'{ZK}/B0403{sfx}.xls')
            for loc, sfx in (('city', 'a'), ('town', 'b'), ('rural', 'c'))}
@@ -93,6 +97,30 @@ def skill_by_class():
     return out
 
 
+# ==== 官方口径: 劳动统计年鉴2024 表1-38 全国按行业分就业人员受教育程度构成(%, 2023) ====
+# 三档: low=未上过学+小学+初中, medium=高中, high=大专+本科+研究生 (MinerU OCR+人工转录)
+YB138 = {  # 门类前缀区间: (low, medium, high)
+    '01-05': (93.4, 5.2, 1.3),   '06-12': (45.6, 22.4, 32.1), '13-43': (61.5, 18.6, 19.9),
+    '44-46': (28.9, 19.6, 51.5), '47-50': (72.9, 13.0, 14.2), '51-52': (52.0, 23.5, 24.5),
+    '53-60': (55.3, 22.5, 22.1), '61-62': (65.7, 21.5, 12.8), '63-65': (10.3, 13.3, 76.3),
+    '66-69': (8.3, 11.2, 80.5),  '70-70': (40.6, 23.2, 36.2), '71-72': (27.7, 17.9, 54.3),
+    '73-75': (9.8, 10.5, 79.6),  '76-79': (62.1, 13.5, 24.4), '80-82': (62.5, 22.4, 15.0),
+    '83-83': (12.5, 9.4, 78.2),  '84-85': (11.5, 14.0, 74.5), '86-90': (32.5, 18.7, 48.8),
+    '91-96': (17.4, 14.0, 68.7),
+}
+
+
+def skill_by_class_official():
+    """{2位码: {low,medium,high}} 劳动统计年鉴门类口径(归一化)。"""
+    out = {}
+    for rng, (l, m, h) in YB138.items():
+        a, b = rng.split('-')
+        tot = l + m + h
+        for c in range(int(a), int(b) + 1):
+            out[f'{c:02d}'] = {'low': l / tot, 'medium': m / tot, 'high': h / tot}
+    return out
+
+
 if __name__ == '__main__':
     ls = land_share_agriculture()
     print(f'农业土地要素份额(占总成本≈产值): {ls:.1%}')
@@ -102,3 +130,4 @@ if __name__ == '__main__':
         d = sk.get(code, {})
         print(f'  {code} {nm}: low={d.get("low",0):.0%} med={d.get("medium",0):.0%} '
               f'high={d.get("high",0):.0%}')
+
