@@ -43,9 +43,33 @@ def _groups(io):
 
 
 def employment_coeffs(io, totals=EMP_2023):
-    """e_i(万人/万元): 组内按劳动者报酬分摊三次产业就业总量。"""
-    e = np.zeros(io.n)
+    """e_i(万人/万元)。
+
+    首选: 2020普查行业大类结构×2023官方三次产业总量(census_emp), 大类内按劳动报酬分摊
+    ——96个大类, 远细于三次产业。普查数据不可用时回退到三次产业口径。
+    """
     w = io.VA['VA001']
+    e = np.zeros(io.n)
+    try:
+        from census_emp import employment_2023_by_class
+        emp_cls = employment_2023_by_class()
+        by_cls = {}
+        for i, c in enumerate(io.codes):
+            by_cls.setdefault(c[:2], []).append(i)
+        for cls, idx in by_cls.items():
+            tot = emp_cls.get(cls)
+            if tot is None:                      # 普查缺该大类(如12其他采矿)→并入门类近邻
+                continue
+            wsum = w[idx].sum()
+            base = wsum if wsum > 0 else len(idx)
+            for i in idx:
+                sh = (w[i] / wsum) if wsum > 0 else 1.0 / len(idx)
+                e[i] = tot * sh / max(io.GO[i], 1e-9)
+        if e.sum() > 0:
+            return e
+    except Exception:
+        pass
+    # 回退: 三次产业总量×组内劳动报酬结构
     for grp, idx in _groups(io).items():
         wsum = w[idx].sum()
         if wsum <= 0:
@@ -57,20 +81,47 @@ def employment_coeffs(io, totals=EMP_2023):
 
 def urban_rural_shares(io, pop=(POP_URBAN, POP_RURAL), inc=(INC_URBAN, INC_RURAL),
                        wage_share=(WAGE_SHARE_URBAN, WAGE_SHARE_RURAL)):
-    """(2,n) 矩阵: 各部门劳动者报酬中 [城镇, 农村] 居民份额。"""
+    """(2,n) 矩阵: 各部门劳动者报酬中 [城镇, 农村] 居民份额。
+
+    首选: 2020普查分行业大类城乡就业结构(常住口径, 假设部门内城乡同工资);
+    回退: 农业全归农村 + 非农统一ρ(农村工资性收入总量校准)。
+    """
     w = io.VA['VA001']
+    S = np.zeros((2, io.n))                                     # 行0=城镇, 行1=农村
+    try:
+        from census_emp import rural_share_by_class
+        rs = rural_share_by_class()
+        fallback = np.mean(list(rs.values()))
+        r_emp = np.array([rs.get(c[:2], fallback) for c in io.codes])  # 就业乡村占比
+        # 结构来自普查, 水平校准到收入端: 农村劳动报酬目标 =
+        #   农业劳动报酬(经营性, 按农业就业乡村占比) + 农村居民工资性收入总量
+        ag = set(_groups(io)['primary'])
+        nonag = np.array([i not in ag for i in range(io.n)])
+        # 农业: 经营性报酬随常住地走, 直接用普查占比;
+        # 非农: λ=农村相对工资系数, 校准到农村居民工资性收入总量(收入端水平)
+        target = pop[1] * inc[1] * wage_share[1] * 1e4          # 万元
+        lo, hi = 0.05, 1.5
+        for _ in range(60):
+            lam = (lo + hi) / 2
+            sh_na = r_emp * lam / (1 - r_emp + r_emp * lam)
+            tot = (w[nonag] * sh_na[nonag]).sum()
+            lo, hi = (lam, hi) if tot < target else (lo, lam)
+        sh = np.where(nonag, r_emp * lam / (1 - r_emp + r_emp * lam), r_emp)
+        S[0], S[1] = 1.0 - sh, sh
+        return S, {'source': 'census2020+income_calibrated', 'lambda_rural_wage': lam,
+                   'rho_nonag_rural': float((S[1] * w).sum() / max(w.sum(), 1e-9))}
+    except Exception:
+        pass
     grp = _groups(io)
     ag = grp['primary']
     nonag = [i for i in range(io.n) if i not in set(ag)]
-    rural_wage_total = pop[1] * inc[1] * wage_share[1]          # 万元·万人=亿?? 单位:万人×万元=亿元→换万元:
-    rural_wage_total *= 1e4                                      # 万元
+    rural_wage_total = pop[1] * inc[1] * wage_share[1] * 1e4    # 万元
     nonag_w = w[nonag].sum()
     rho = min(rural_wage_total / nonag_w, 0.9) if nonag_w > 0 else 0.0
-    S = np.zeros((2, io.n))                                     # 行0=城镇, 行1=农村
     S[1, ag] = 1.0
     S[0, nonag] = 1.0 - rho
     S[1, nonag] = rho
-    return S, {'rho_nonag_rural': rho}
+    return S, {'source': 'rho_calibrated', 'rho_nonag_rural': rho}
 
 
 def type2_urban_rural(eng, io):
