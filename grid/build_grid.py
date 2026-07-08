@@ -24,13 +24,19 @@ import rasterio
 from rasterio.features import rasterize
 from rasterio.transform import from_origin
 
+import glob
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 GRID_DATA = os.path.join(HERE, "griddata")
+# SPAM physical-area GeoTIFFs; prefer SPAM2020 V2r2, fall back to SPAM2010.
+_SPAM_CANDIDATES = (
+    "/root/data/数据/SPAM2020/spam2020V2r2_global_physical_area",
+    "/root/data/CASM/grid_data/spam/spam2010_phys/spam2010_phys",
+    "/root/data/CASM/grid_data/spam/spam2010_phys",
+)
 SPAM_DIR = os.environ.get(
     "SPAM_DIR",
-    "/root/data/CASM/grid_data/spam/spam2010_phys/spam2010_phys"
-    if os.path.isdir("/root/data/CASM/grid_data/spam/spam2010_phys/spam2010_phys")
-    else "/root/data/CASM/grid_data/spam/spam2010_phys",
+    next((p for p in _SPAM_CANDIDATES if os.path.isdir(p)), _SPAM_CANDIDATES[0]),
 )
 GAEZ_DIR = os.environ.get(
     "GAEZ_DIR",
@@ -47,23 +53,27 @@ CROPS = {
     "MAIZ": ("MAIZ", "yxHr_mze.tif", "siHr_mze.tif"),
     "SOYS": ("SOYB", "yxHr_soy.tif", "siHr_soy.tif"),
 }
-# all 42 SPAM crops, to sum a full cropland extent for context
-ALL_SPAM = ("ACOF BANA BARL BEAN CASS CHIC CNUT COCO COTT COWP GROU LENT MAIZ "
-            "OCER OFIB OILP OOIL OPUL ORTS PIGE PLNT PMIL POTA RAPE RCOF REST "
-            "RICE SESA SMIL SORG SOYB SUGB SUGC SUNF SWPO TEAS TEMF TOBA TROF "
-            "VEGE WHEA YAMS").split()
-
 RES = 1.0 / 12.0
 W, H = 4320, 2160
 
 
 def spam_path(code):
-    for pat in (f"spam2010V2r0_global_A_{code}_A.tif",
-                f"spam2010V2r0_global_A_{code}_A.tif".lower()):
-        p = os.path.join(SPAM_DIR, pat)
-        if os.path.exists(p):
-            return p
-    raise FileNotFoundError(code)
+    """Locate a SPAM 'all-technology' physical-area tile for `code`,
+    matching both the SPAM2020 (spam2020_V2r2_global_A_MAIZ_A.tif) and
+    SPAM2010 (spam2010V2r0_global_A_MAIZ_A.tif) filename patterns."""
+    hits = glob.glob(os.path.join(SPAM_DIR, f"*_A_{code}_A.tif"))
+    if not hits:
+        raise FileNotFoundError(f"{code} in {SPAM_DIR}")
+    return hits[0]
+
+
+def all_spam_codes():
+    """Every crop code present as an all-tech tile in SPAM_DIR."""
+    codes = set()
+    for p in glob.glob(os.path.join(SPAM_DIR, "*_A_*_A.tif")):
+        base = os.path.basename(p)
+        codes.add(base.rsplit("_A_", 1)[1].rsplit("_A.tif", 1)[0])
+    return sorted(codes)
 
 
 def read(path):
@@ -108,6 +118,7 @@ def province_raster():
 
 def main():
     os.makedirs(GRID_DATA, exist_ok=True)
+    print(f"SPAM source: {SPAM_DIR}")
     mask = china_mask()
     print(f"China cells in mask: {mask.sum()}")
 
@@ -140,13 +151,10 @@ def main():
         out[f"yx_{c}"] = yx[sel]
         out[f"si_{c}"] = si[sel]
 
-    # full cropland extent (all 42 crops) for reporting only
+    # full cropland extent (all SPAM crops in this release) for reporting
     total = np.zeros((H, W))
-    for code in ALL_SPAM:
-        try:
-            total += read(spam_path(code))
-        except FileNotFoundError:
-            pass
+    for code in all_spam_codes():
+        total += read(spam_path(code))
     out["cropland_all"] = total[sel]
 
     path = os.path.join(GRID_DATA, "china_grid.npz")
