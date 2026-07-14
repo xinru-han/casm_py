@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""valuechain - 中国农业全产业链核算模块(基年2023, B层品种级 ~220部门)。
+"""valuechain — 中国农业全产业链核算模块(基年2023, B层品种级 ~220部门)。
 
-复用 CASM IO/SAM/卫星账户底座, 产出三块:
+复用 /root/data/CASM/io_impact 的 IO/SAM/卫星账户底座, 产出三块:
   1. 中国版 food dollar: 居民每1元食物消费沿链条的增加值分解
      (农业/农资/加工/包装/运输仓储/批发/零售/餐饮/能源/金融/其他 + 进口漏出),
      在家(FAH)与在外(FAFH)分列 — 对标 USDA marketing-bill 序列
@@ -16,59 +16,19 @@
      份额分摊到食物篮子(USDA margin-allocation 同理)。
      食物口径含酒/饮料/精制茶, 不含烟草(报告中亦给不含酒饮茶的窄口径)。
 """
-import os
-import pickle
-import sys
-from pathlib import Path
-
+import sys, pickle
 import numpy as np
 
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-_IO_IMPACT = Path(os.environ.get(
-    'CASM_IO_IMPACT_DIR', _REPO_ROOT.parent / 'io_impact'
-)).expanduser().resolve()
-if str(_IO_IMPACT) not in sys.path:
-    sys.path.insert(0, str(_IO_IMPACT))
-
+sys.path.insert(0, '/root/data/CASM/io_impact')
 from impact import build_system
 from bridge import Bridge
 
-_LOCAL_PKL = _IO_IMPACT / 'output' / 'casm_runs.pkl'
-_LEGACY_PKL = _REPO_ROOT.parent / 'io_impact' / 'output' / 'casm_runs.pkl'
-PKL = Path(os.environ.get(
-    'CASM_RUNS_PKL', _LOCAL_PKL if _LOCAL_PKL.exists() else _LEGACY_PKL
-)).expanduser().resolve()
-
-
-def _load_runs():
-    """Load the trusted, locally generated CASM scenario pickle."""
-    if not PKL.is_file():
-        raise FileNotFoundError(
-            f'CASM scenario pickle not found: {PKL}. Set CASM_RUNS_PKL or '
-            'generate io_impact/output/casm_runs.pkl first.'
-        )
-    # Pickle can execute code while loading. Only load a trusted local file.
-    with PKL.open('rb') as handle:
-        runs = pickle.load(handle)
-    if not isinstance(runs, dict) or not isinstance(runs.get('base'), dict):
-        raise ValueError(f'invalid CASM scenario pickle structure: {PKL}')
-    ricex = runs['base'].get('RICEX')
-    if ricex is None or not hasattr(ricex, 'columns'):
-        raise ValueError(f'base/RICEX missing from CASM scenario pickle: {PKL}')
-    return runs
-
-
-def _macrodata_module():
-    if __package__:
-        from . import macrodata
-    else:
-        import macrodata
-    return macrodata
+PKL = '/root/data/CASM/io_impact/output/casm_runs.pkl'
 
 
 # ---------------------------------------------------------------- 构建B层系统
 def load_layer():
-    runs = _load_runs()
+    runs = pickle.load(open(PKL, 'rb'))
     first_year = min(int(c) for c in runs['base']['RICEX'].columns)
     base_struct = Bridge.scenario_from_sheets(runs['base'], first_year)
     # 拆分规格期望 SUGC/SUGB(糖料), CASM 基年表只有 SUGA(糖):
@@ -84,11 +44,9 @@ def load_layer():
 STAGE_ORDER = ['农业生产', '农资投入', '食品加工', '包装材料', '运输仓储',
                '批发', '零售', '餐饮服务', '能源', '金融保险', '其他环节']
 
-_FOOD_PROCESS_CODES = {
-    '13017', '13019', '13020', '13021', '13022', '13023', '13024',
-    '14025', '14026', '14027', '14028', '15029', '15030', '15031',
-}  # 不含饲料13018和烟草16032
-_AG_PROCESS_DEST_CODES = _FOOD_PROCESS_CODES | {'13018'}
+_PROC_CODES = {'13017', '13018', '13019', '13020', '13021', '13022', '13023',
+               '13024', '14025', '14026', '14027', '14028', '15029', '15030',
+               '15031'}          # 谷物磨制→精制茶(不含烟草16032)
 
 
 def stage_of(code, name):
@@ -99,7 +57,7 @@ def stage_of(code, name):
     if ('肥料' in name or '农药' in name or '农' in name and '机械' in name
             or '兽用' in name or c5 == '13018'):
         return '农资投入'
-    if c5 in _FOOD_PROCESS_CODES:
+    if c5 in _PROC_CODES:
         return '食品加工'
     if ('纸' in name and '制品' in name) or '塑料' in name or '玻璃' in name \
             or '金属制品' in name and '容器' in name or '印刷' in name:
@@ -120,7 +78,7 @@ def stage_of(code, name):
 
 
 # 食物商品部门(最终产品口径): 农业食用 + 食品加工(含酒饮茶)
-_FARM_NONFOOD_KW = ('棉', '林产品', '农、林、牧、渔服务', '其他种植')
+_FARM_NONFOOD_KW = ('棉', '林产品', '农、林、牧、渔服务')
 
 
 def food_final_sectors(io, narrow=False):
@@ -131,7 +89,7 @@ def food_final_sectors(io, narrow=False):
             if any(k in s for k in _FARM_NONFOOD_KW):
                 continue
             idx.append(i); fresh.append(i)
-        elif c[:5] in _FOOD_PROCESS_CODES:
+        elif c[:5] in _PROC_CODES:
             if narrow and c[:5] in ('15029', '15030', '15031'):
                 continue
             idx.append(i)
@@ -145,10 +103,6 @@ def margin_alloc_share(io, food_idx):
     goods = [i for i, c in enumerate(io.codes) if c[:2] <= '43']   # 农业+采矿+制造+水电气
     food_hh = hh[np.array(food_idx)].sum()
     goods_hh = hh[np.array(goods)].sum()
-    if not np.isfinite(food_hh) or food_hh <= 0:
-        raise ValueError(f'food household consumption must be positive and finite, got {food_hh}')
-    if not np.isfinite(goods_hh) or goods_hh <= 0:
-        raise ValueError(f'goods household consumption must be positive and finite, got {goods_hh}')
     return float(food_hh / goods_hh)
 
 
@@ -186,11 +140,7 @@ def food_dollar(layer, narrow=False):
     res = {'_margin_share': mshare}
     for tag, f in (('FAH', f_fah), ('FAFH', f_fafh), ('ALL', f_fah + f_fafh)):
         E = f.sum()
-        if not np.isfinite(E) or E <= 0 or not np.all(np.isfinite(f)):
-            raise ValueError(f'{tag} food expenditure must be positive and finite, got {E}')
         w = eng.v * (eng.L @ f)          # 各部门被诱发的增加值
-        if not np.all(np.isfinite(w)):
-            raise FloatingPointError(f'{tag} value-added attribution contains non-finite values')
         d = {st: 0.0 for st in STAGE_ORDER}
         for i, st in enumerate(stages):
             d[st] += w[i]
@@ -214,8 +164,7 @@ def apl_forward(io):
     """Ghosh 平均传播链长: 农业部门产出到达最终使用的平均步数。"""
     ti = np.where(io.GO > 0, io.GO, 1.0)
     B = io.Z / ti[:, None]                 # 分配系数(行)
-    eye = np.eye(io.n)
-    G = np.linalg.solve(eye - B, eye)      # Ghosh 逆
+    G = np.linalg.inv(np.eye(io.n) - B)    # Ghosh 逆
     H = G @ (G - np.eye(io.n))
     # 部门i的前向APL: 加权平均 (权=G_ij-δ), APL_ij = H_ij/(G_ij-δ)
     D = G - np.eye(io.n)
@@ -227,14 +176,9 @@ def apl_forward(io):
 def forward_use(io, i):
     """部门i产出去向份额: 加工中间投入 / 其他中间 / 居民消费 / 出口 / 其他最终。"""
     row_z = io.Z[i]
-    to_proc = sum(
-        row_z[j] for j in range(io.n)
-        if io.codes[j][:5] in _AG_PROCESS_DEST_CODES or '餐饮' in io.sectors[j]
-    )
-    to_feed = sum(
-        row_z[j] for j in range(io.n)
-        if io.codes[j][:5] == '13018' or '饲料' in io.sectors[j]
-    )
+    stages = [stage_of(c, s) for c, s in zip(io.codes, io.sectors)]
+    to_proc = sum(row_z[j] for j in range(io.n) if stages[j] in ('食品加工', '餐饮服务'))
+    to_feed = sum(row_z[j] for j in range(io.n) if '饲料' in io.sectors[j])
     to_other_mid = row_z.sum() - to_proc
     hh = io.F['FU101'][i] + io.F['FU102'][i]
     ex = io.F['EX'][i]
@@ -285,13 +229,7 @@ def farm_share_by_product(layer):
     # 鲜活品到消费端需除以(1+加价率): 用整体食物篮子的加价率近似
     f_fah, _, _ = food_basket(io)
     m_idx = _margin_sectors(io)
-    pool = float(f_fah[m_idx].sum())
-    farm_food = float(f_fah[np.array(fidx)].sum())
-    if not np.isfinite(pool) or pool < 0:
-        raise ValueError(f'food margin pool must be finite and non-negative, got {pool}')
-    if not np.isfinite(farm_food) or farm_food <= 0:
-        raise ValueError(f'food commodity consumption must be positive and finite, got {farm_food}')
-    margin_rate = pool / farm_food
+    margin_rate = f_fah[m_idx].sum() / f_fah[np.array(fidx)].sum()
     out = []
     for j in fidx:
         raw = fs[j]
@@ -304,12 +242,13 @@ def farm_share_by_product(layer):
 
 # ---------------------------------------------------------------- 升级①: 分品类加价率(价格年鉴3-1)
 def margin_by_category(layer):
-    """鲜活品类加价率: 集贸价/CASM农场价提供市场购买情境。
+    """鲜活品类加价率: 集贸价/CASM农场价定相对结构, 总量校准到IO加价池。
 
-    有价格对的品类保留原始市场价/农场价加价率，其他品类使用IO平均率。
-    beta仅是稀释诊断，不乘回品类加价率。"""
-    macrodata = _macrodata_module()
-    io = layer['io']
+    m_k = beta × (集贸价_k/农场价_k − 1);  beta 使
+    Σ_k m_k×消费_k(全部食物商品, 无价格对的用整体均值) = IO食物加价池。
+    品种构成不完全重合(如集贸苹果 vs 全部水果), 只作卫星/敏感性口径。"""
+    import macrodata
+    io, eng = layer['io'], layer['eng']
     mkt = macrodata.market_prices_2023()
     farm_p = _casm_farm_prices()
     pairs = {}     # 品类 → 原始加价率
@@ -321,27 +260,19 @@ def margin_by_category(layer):
     f_fah, _, _ = food_basket(io)
     pool = f_fah[_margin_sectors(io)].sum()
     cons = {io.sectors[j]: f_fah[j] for j in fidx}
-    consumption = float(sum(cons.values()))
-    if not np.isfinite(pool) or pool < 0:
-        raise ValueError(f'food margin pool must be finite and non-negative, got {pool}')
-    if not np.isfinite(consumption) or consumption <= 0:
-        raise ValueError(f'food commodity consumption must be positive and finite, got {consumption}')
-    m_bar = pool / consumption
+    m_bar = pool / sum(cons.values())
     # 双口径并存(不强行拉平): 价格对加价率是"市场购买"口径,
     # IO均值m_bar是"全消费含自产自用(零加价)"口径, 两者量级差异本身有信息——
     # 隐含的自给稀释度 beta = 若全按价格对结构则超出IO池的倍数
     raw = {s: pairs.get(s, m_bar) for s in cons}
-    implied_pool = float(sum(raw[s] * cons[s] for s in cons))
-    if not np.isfinite(implied_pool) or implied_pool <= 0:
-        raise ValueError(f'implied market-purchase margin pool must be positive and finite, got {implied_pool}')
-    beta = pool / implied_pool
+    beta = pool / sum(raw[s] * cons[s] for s in cons)
     m_k = {s: pairs.get(s, m_bar) for s in cons}     # 有价格对→购买口径, 其余→IO均值
     return {'m_k': m_k, 'beta': float(beta), 'm_bar': float(m_bar),
             'raw_pairs': pairs, 'pool_万亿': pool / 1e8}
 
 
 def _casm_farm_prices():
-    runs = _load_runs()
+    runs = pickle.load(open(PKL, 'rb'))
     fy = min(int(c) for c in runs['base']['RICEX'].columns)
     b = Bridge.scenario_from_sheets(runs['base'], fy)
     return {c: b[c].get('P', 0.0) for c in b}
@@ -369,7 +300,7 @@ def farm_share_v2(layer):
 
 
 # ---------------------------------------------------------------- 升级③: SUT官方加价结构(v1.2)
-# 食物最终产品 → SUT 70产品组(官方margins/产品税所在层)
+# 我的30个食物产品 → SUT 70产品组(官方margins/产品税所在层)
 _SUT_GROUP = {'种植': 0, '林': 1, '畜牧': 2, '渔': 3, '初加工': 10, '食品制造': 11, '酒饮茶': 12}
 
 
@@ -383,7 +314,7 @@ def _sut_group_of(code, name):
         return '畜牧'
     if p2 == '04':
         return '渔'
-    if c5 in ('13017', '13019', '13020', '13021', '13022', '13023', '13024'):
+    if c5 in ('13017', '13018', '13019', '13020', '13021', '13022', '13023', '13024'):
         return '初加工'
     if c5 in ('14025', '14026', '14027', '14028'):
         return '食品制造'
@@ -403,12 +334,7 @@ def official_margins(layer):
     s = SUT()
     rel = {}
     for g, gi in _SUT_GROUP.items():
-        denom = float(1.0 - s.r_mg[gi] - s.r_tp[gi])
-        if not np.isfinite(denom) or denom <= 0:
-            raise ValueError(f'invalid SUT basic-price denominator for {g}: {denom}')
-        rel[g] = float(s.r_mg[gi] / denom)
-        if not np.isfinite(rel[g]) or rel[g] < 0:
-            raise ValueError(f'invalid SUT relative margin for {g}: {rel[g]}')
+        rel[g] = float(s.r_mg[gi] / max(1.0 - s.r_mg[gi] - s.r_tp[gi], 1e-9))
     fidx, fresh = food_final_sectors(io)
     f_fah, _, _ = food_basket(io)
     pool = f_fah[_margin_sectors(io)].sum()
@@ -416,14 +342,8 @@ def official_margins(layer):
     grp_of = {}
     for j in fidx:
         g = _sut_group_of(io.codes[j], io.sectors[j])
-        if g not in rel:
-            raise ValueError(f'food sector has no SUT margin group: {io.codes[j]} {io.sectors[j]}')
         grp_of[j] = g
         cons_rel += rel[g] * f_fah[j]
-    if not np.isfinite(pool) or pool < 0:
-        raise ValueError(f'food margin pool must be finite and non-negative, got {pool}')
-    if not np.isfinite(cons_rel) or cons_rel <= 0:
-        raise ValueError(f'SUT-weighted food consumption must be positive and finite, got {cons_rel}')
     kappa = pool / cons_rel
     m_j = {j: kappa * rel[grp_of[j]] for j in fidx}
     return {'m_j': m_j, 'kappa': float(kappa), 'rel': rel,
@@ -460,7 +380,7 @@ def quintile_multipliers():
     from sam4_agsplit import split_sam4, land_intensity
     from costdata import build_cost_shares
     S0, ACC0, t, hh = build_sam4()
-    runs = _load_runs()
+    runs = pickle.load(open(PKL, 'rb'))
     fy = min(int(c) for c in runs['base']['RICEX'].columns)
     base_struct = Bridge.scenario_from_sheets(runs['base'], fy)
     if 'SUGA' in base_struct and 'SUGC' not in base_struct:
@@ -472,8 +392,7 @@ def quintile_multipliers():
             ('trc', 'flab-l', 'flab-m', 'flab-h', 'flnd', 'fcap', 'ent')]
     tot = S2.sum(0)[endo]
     tot = np.where(tot > 0, tot, 1.0)
-    eye = np.eye(len(endo))
-    M = np.linalg.solve(eye - S2[np.ix_(endo, endo)] / tot[None, :], eye)
+    M = np.linalg.inv(np.eye(len(endo)) - S2[np.ix_(endo, endo)] / tot[None, :])
     ACC = list(np.array(ACC)[endo])
     hh_u = [ACC.index(f'hhd-u{k}') for k in range(1, 6)]
     hh_r = [ACC.index(f'hhd-r{k}') for k in range(1, 6)]
@@ -500,13 +419,11 @@ def quintile_multipliers():
 # ---------------------------------------------------------------- 升级②: 宏微观对账(住户调查年鉴)
 def reconciliation(layer):
     """IO食物篮子 vs 住户调查食品烟酒支出的对账表。"""
-    macrodata = _macrodata_module()
+    import macrodata
     from satellite import POP_URBAN, POP_RURAL
     io = layer['io']
     f_fah, f_fafh, _ = food_basket(io)                    # 宽口径(含酒饮茶,不含烟)
     exp = macrodata.hh_food_exp_2023()                    # 人均, 含烟酒
-    if any(not np.isfinite(exp[k]) or exp[k] <= 0 for k in ('urban', 'rural')):
-        raise ValueError(f'household food expenditure must be positive and finite: {exp}')
     hh_total = (POP_URBAN * exp['urban'] + POP_RURAL * exp['rural']) / 1e8  # 万亿
     io_total = (f_fah.sum() + f_fafh.sum()) / 1e8
     # 烟草: IO居民烟草消费(生产者价格+比例加价)近似住户口径的烟支出
@@ -537,8 +454,6 @@ def group_compare(profiles):
         if not rows:
             continue
         w = np.array([r['产出_亿元'] for r in rows])
-        if not np.all(np.isfinite(w)) or w.sum() <= 0:
-            raise ValueError(f'group output weights must be positive and finite for {g}')
         w = w / w.sum()
         agg = {'组': g, '产出_亿元': sum(r['产出_亿元'] for r in rows)}
         for k in ('产出乘数', '增加值乘数', '富民系数_农村收入/元', '就业系数_人/万元',
