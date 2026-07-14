@@ -1,14 +1,15 @@
 """Run the Python CASM baseline and compare every output table against the
 numbers GAMS wrote into 3RESULTCOM.XLSX."""
 
-import sys
+import os
 import numpy as np
 import openpyxl
 
 from casm.simulate import run_base
 from casm.output import Output
 
-CASM_DIR = "/root/data/CASM/CASM20260514"
+CASM_DIR = os.environ.get("CASM_DIR", "/root/data/CASM/CASM20260514")
+EXPECTED_REFERENCE_CELLS = 8798
 
 
 def read_template_sheet(ws):
@@ -43,42 +44,69 @@ def main():
 
     wb = openpyxl.load_workbook(f"{CASM_DIR}/3RESULTCOM.XLSX",
                                 read_only=True, data_only=True)
-    worst = []
-    total = 0
-    for name, df in sorted(sheets.items()):
-        if name not in wb.sheetnames:
-            print(f"{name}: sheet missing in template")
-            continue
-        ref = read_template_sheet(wb[name])
-        if not ref:
-            print(f"{name}: no reference values")
-            continue
-        ours = {}
-        for label in df.index:
-            for yr in df.columns:
-                ours[(label.upper(), yr)] = df.loc[label, yr]
-        maxabs = maxrel = 0.0
-        nch = 0
-        bad = None
-        for key, refv in ref.items():
-            if key not in ours:
+    failures = set()
+    total = total_ref = 0
+    try:
+        for name, df in sorted(sheets.items()):
+            if name not in wb.sheetnames:
+                print(f"{name}: sheet missing in template")
+                failures.add(name)
                 continue
-            v = ours[key]
-            da = abs(v - refv)
-            dr = da / max(abs(refv), 1e-6)
-            nch += 1
-            if da > maxabs:
-                maxabs = da
-            if dr > maxrel and da > 1e-6:
-                maxrel, bad = dr, (key, refv, v)
-        total += nch
-        status = "OK " if (maxabs < 5e-3 or maxrel < 1e-6) else "DIFF"
-        line = f"{status} {name:6s} cells={nch:4d} max|d|={maxabs:.2e} maxrel={maxrel:.2e}"
-        if bad and maxrel > 1e-6 and maxabs > 5e-3:
-            line += f"  worst {bad[0]} ref={bad[1]:.4f} got={bad[2]:.4f}"
-            worst.append(name)
-        print(line)
-    print(f"\ncompared {total} cells; sheets with differences: {worst or 'none'}")
+            ref = read_template_sheet(wb[name])
+            if not ref:
+                print(f"{name}: no reference values")
+                failures.add(name)
+                continue
+            total_ref += len(ref)
+            ours = {}
+            for label in df.index:
+                for yr in df.columns:
+                    ours[(label.upper(), yr)] = df.loc[label, yr]
+            missing = sorted(set(ref) - set(ours))
+            maxabs = maxrel = 0.0
+            nonfinite = 0
+            nch = 0
+            bad = None
+            for key, refv in ref.items():
+                if key not in ours:
+                    continue
+                v = ours[key]
+                if not np.isfinite(refv) or not np.isfinite(v):
+                    nonfinite += 1
+                    bad = (key, refv, v)
+                    nch += 1
+                    continue
+                da = abs(v - refv)
+                dr = da / max(abs(refv), 1e-6)
+                nch += 1
+                if da > maxabs:
+                    maxabs = da
+                if dr > maxrel and da > 1e-6:
+                    maxrel, bad = dr, (key, refv, v)
+            total += nch
+            different = nonfinite > 0 or (maxabs >= 5e-3 and maxrel >= 1e-6)
+            status = "OK " if not missing and not different else "DIFF"
+            line = (f"{status} {name:6s} cells={nch:4d}/{len(ref):4d} "
+                    f"max|d|={maxabs:.2e} maxrel={maxrel:.2e}")
+            if missing:
+                line += f"  missing={len(missing)} first={missing[0]}"
+                failures.add(name)
+            if nonfinite:
+                line += f"  nonfinite={nonfinite}"
+                failures.add(name)
+            if bad and different:
+                line += f"  worst {bad[0]} ref={bad[1]:.4f} got={bad[2]:.4f}"
+                failures.add(name)
+            print(line)
+    finally:
+        wb.close()
+    if total != total_ref or total_ref != EXPECTED_REFERENCE_CELLS:
+        failures.add("<cell-count>")
+    failed = sorted(failures)
+    print(f"\ncompared {total}/{total_ref} reference cells; "
+          f"sheets with differences: {failed or 'none'}")
+    if failed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

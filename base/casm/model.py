@@ -268,16 +268,21 @@ class Model:
     def solve_year(self, yp: YearParams, px0, qm0, qe0, qm_fix_vals=None,
                    tol=1e-10, maxit=80):
         """Semismooth Newton with numerical Jacobian and line search."""
+        tol = float(tol)
+        maxit = int(maxit)
+        if not np.isfinite(tol) or tol <= 0:
+            raise ValueError(f"tol must be finite and positive, got {tol!r}")
+        if maxit <= 0:
+            raise ValueError(f"maxit must be positive, got {maxit!r}")
         iP, iM, iE = self._unknown_layout(yp)
         nP, nM, nE = len(iP), len(iM), len(iE)
         z = np.concatenate([np.log(px0[iP]),
                             np.maximum(qm0[iM], 0.0),
                             np.maximum(qe0[iE], 0.0)])
         F = self.residual(z, yp, qm_fix_vals)
-        best = np.linalg.norm(F, np.inf)
-        for it in range(maxit):
+        for _ in range(maxit):
             nrm = np.linalg.norm(F, np.inf)
-            if nrm < tol:
+            if nrm <= tol:
                 break
             J = self._jacobian(z, F, yp, qm_fix_vals)
             try:
@@ -302,7 +307,7 @@ class Model:
                 break
             z, F = z_try, F_try
         nrm = np.linalg.norm(F, np.inf)
-        if nrm > 1e-7:
+        if not np.isfinite(nrm) or nrm > tol:
             raise RuntimeError(f"MCP solve failed in {yp.t}: |F|={nrm:.2e}")
 
         n = self.n

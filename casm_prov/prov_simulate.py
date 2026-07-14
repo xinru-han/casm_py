@@ -9,18 +9,18 @@ couples provinces (national price + national trade pool).
 ``run_regional`` returns everything the output layer needs:
     res_nat[name][t]  national pool aggregates (vectors over C)
     res_prov[p][name][t]  per-province vectors
-    nrt[p][c][t]  net interprovincial transfer (QDT_p - QX_p)
+    nrt[p][c][t]  net interprovincial inflow after allocating gross foreign
+                  trade to provinces (sums to zero across provinces)
 plus the province Data/Model objects for reporting.
 """
 
 from __future__ import annotations
 
-import sys
 import numpy as np
 
-CASM_PY = "/root/data/CASM/casm_python"
-if CASM_PY not in sys.path:
-    sys.path.insert(0, CASM_PY)
+from casm_prov.paths import BASE_PY, add_code_path
+
+add_code_path(BASE_PY)
 
 from casm.calib import Calibration            # noqa: E402
 from casm.model import Model, YearParams      # noqa: E402
@@ -31,6 +31,45 @@ from casm_prov.prov_data import (build_province_data, national_data,  # noqa: E4
                                  CASM_DIR)
 from casm_prov.prov_reader import province_files                      # noqa: E402
 from casm_prov.prov_model import RegionalModel                        # noqa: E402
+
+
+def _normalised_trade_weights(primary, fallback):
+    """Normalise province-by-commodity weights with a deterministic fallback."""
+    primary = np.asarray(primary, dtype=float)
+    fallback = np.asarray(fallback, dtype=float)
+    if primary.shape != fallback.shape or primary.ndim != 2:
+        raise ValueError("trade-allocation arrays must have the same 2-D shape")
+    if not np.isfinite(primary).all() or not np.isfinite(fallback).all():
+        raise ValueError("trade-allocation arrays must be finite")
+    primary = np.maximum(primary, 0.0)
+    fallback = np.maximum(fallback, 0.0)
+    out = np.zeros_like(primary)
+    for j in range(primary.shape[1]):
+        values = primary[:, j]
+        if values.sum() <= 0:
+            values = fallback[:, j]
+        if values.sum() <= 0:
+            values = np.ones(primary.shape[0])
+        out[:, j] = values / values.sum()
+    return out
+
+
+def trade_allocation_weights(pdata, tb=TBASE):
+    """Fixed provincial shares used to locate pool-level gross foreign trade.
+
+    Base provincial import/export allocations are the primary weights.  A
+    commodity with no base gross flow falls back to demand shares for imports
+    and production shares for exports.  Columns always sum to one, including
+    diagnostic runs containing only a subset of provinces.
+    """
+    if not pdata:
+        raise ValueError("at least one province is required for trade allocation")
+    qm = np.vstack([d.QM0[tb].to_numpy(dtype=float) for d in pdata])
+    qe = np.vstack([d.QE0[tb].to_numpy(dtype=float) for d in pdata])
+    qdt = np.vstack([d.QDT0[tb].to_numpy(dtype=float) for d in pdata])
+    qx = np.vstack([d.QX0[tb].to_numpy(dtype=float) for d in pdata])
+    return (_normalised_trade_weights(qm, qdt),
+            _normalised_trade_weights(qe, qx))
 
 
 def _advance_yp(prev, m, gr, H, C, t):
@@ -93,7 +132,12 @@ def run_regional(progress=None, growth_overrides=None, only=None):
     if progress:
         progress("构建 31 省模型（读取平衡表 + 全国参数校准）…")
     pmods, pdata, pnames = [], [], []
-    for order, name, path in province_files():
+    files = province_files()
+    available = {name for _, name, _ in files}
+    unknown = set(only or ()) - available
+    if unknown:
+        raise ValueError(f"unknown province name(s): {sorted(unknown)}")
+    for order, name, path in files:
         if only and name not in only:
             continue
         d = build_province_data(path, name)
@@ -106,7 +150,8 @@ def run_regional(progress=None, growth_overrides=None, only=None):
         progress(f"已构建 {len(pmods)} 省。开始区域均衡递归求解 …")
 
     rm = RegionalModel(nat_m, pmods)
-    gr = Growth(CASM_DIR, overrides=growth_overrides)
+    gr = Growth(str(CASM_DIR), overrides=growth_overrides)
+    qm_weights, qe_weights = trade_allocation_weights(pdata)
 
     res_nat = {}
     res_prov = {p: {} for p in pnames}
@@ -117,19 +162,29 @@ def run_regional(progress=None, growth_overrides=None, only=None):
         for k in ("QX", "QDT", "QM", "QE", "PD", "px"):
             res_nat.setdefault(k, {})[t] = sol[k]
         # per-province quantities + net transfer
-        for p, v, yp in zip(pnames, sol["per"], yps):
+        nrt_total = np.zeros(len(C))
+        for ip, (p, v, yp) in enumerate(zip(pnames, sol["per"], yps)):
+            qm_p = qm_weights[ip] * sol["QM"]
+            qe_p = qe_weights[ip] * sol["QE"]
             for k in ("QX", "AC", "YC", "QDF", "QDL", "QDP", "QDC", "QDO",
                       "QDW", "QDS", "STV", "QDT"):
                 res_prov[p].setdefault(k, {})[t] = v[k]
-            res_prov[p].setdefault("PX", {})[t] = sol["px"]
-            res_prov[p].setdefault("PD", {})[t] = sol["PD"]
+            res_prov[p].setdefault("PX", {})[t] = v["PX"]
+            res_prov[p].setdefault("PD", {})[t] = v["PD"]
+            res_prov[p].setdefault("QM", {})[t] = qm_p
+            res_prov[p].setdefault("QE", {})[t] = qe_p
             # per-capita food demand (province population)
             popall = sum(yp.POPH[h] for h in H)
             res_prov[p].setdefault("QDFPC", {})[t] = v["QDF"] / popall * 1000 * 2
             res_prov[p].setdefault("POPH", {})[t] = dict(yp.POPH)
             res_prov[p].setdefault("INCPC", {})[t] = dict(yp.INCPC)
             res_prov[p].setdefault("GDPT", {})[t] = yp.GDPT
-            nrt[p][t] = v["QDT"] - v["QX"]           # endogenous net inflow
+            # Provincial material balance:
+            # QX + QM + NRT = QDT + QE.  Unlike the old QDT-QX proxy, this is
+            # genuine interprovincial net inflow and therefore sums to zero.
+            nrt[p][t] = v["QDT"] + qe_p - v["QX"] - qm_p
+            nrt_total += nrt[p][t]
+        res_nat.setdefault("NRT_SUM", {})[t] = nrt_total
 
     # ---- base year ----------------------------------------------------------
     tb = TBASE
@@ -160,7 +215,8 @@ def run_regional(progress=None, growth_overrides=None, only=None):
 
     return {"res_nat": res_nat, "res_prov": res_prov, "nrt": nrt,
             "pnames": pnames, "pdata": pdata, "pmods": pmods,
-            "nat": nat, "nat_m": nat_m, "C": C, "H": H}
+            "nat": nat, "nat_m": nat_m, "C": C, "H": H,
+            "qm_weights": qm_weights, "qe_weights": qe_weights}
 
 
 if __name__ == "__main__":

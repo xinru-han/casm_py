@@ -4,17 +4,21 @@ Economics (v1, "law of one price" spatial equilibrium):
 
 * one national producer price per commodity per year;
 * each province supplies / demands at that price through the national
-  behavioural equations calibrated to its own 2023 base (province Model);
+  behavioural equations calibrated to its 2025 control levels, allocated
+  using provincial structure observed in 2023 (province Model);
 * a national trade *pool* aggregates every province and clears international
   imports/exports against world-price parity — this is exactly the national
   CASM's TRADEEQ + export/import complementarity, but with
 
       QX_pool(px) = Σ_p QX_p(px)      QDT_pool(px) = Σ_p QDT_p(px)
 
-* each province's **net interprovincial transfer is the endogenous residual**
-      NRT_p(c) = QDT_p(c) − QX_p(c) − netintl_p(c)
-  with, in this pooled closure, international trade booked at the pool level,
-  so NRT_p(c) = QDT_p(c) − QX_p(c) and  Σ_p NRT_p(c) = QM_pool − QE_pool.
+International trade is solved at the national pool level.  The reporting layer
+then locates gross imports and exports using fixed provincial base shares and
+defines genuine interprovincial net inflow by the material balance
+
+    NRT_p(c) = QDT_p(c) + QE_p(c) - QX_p(c) - QM_p(c),
+
+so ``sum_p NRT_p(c) = 0``.  This allocation does not identify bilateral flows.
 
 The single-year problem therefore has the *same* unknowns and equations as the
 national model (national Model supplies the layout, masks and world-price
@@ -24,20 +28,22 @@ Fischer–Burmeister semismooth-Newton machinery unchanged in spirit.
 
 from __future__ import annotations
 
-import sys
 import numpy as np
 
-CASM_PY = "/root/data/CASM/casm_python"
-if CASM_PY not in sys.path:
-    sys.path.insert(0, CASM_PY)
+from casm_prov.paths import BASE_PY, add_code_path
+
+add_code_path(BASE_PY)
 
 from casm.model import Model, YearParams   # noqa: E402
+from casm.data import TBASE                # noqa: E402
 
 
 class RegionalModel:
     def __init__(self, nat_model: Model, prov_models):
         self.nat = nat_model            # national layout / world-price block
         self.provs = list(prov_models)  # per-province Model objects
+        if not self.provs:
+            raise ValueError("RegionalModel requires at least one provincial model")
         self.n = nat_model.n
 
     # ---- aggregate forward: sum the provincial forwards at price px --------
@@ -46,13 +52,25 @@ class RegionalModel:
     # still uses the hub price px.
     def forward_agg(self, px, yps):
         n = self.n
+        if len(yps) != len(self.provs):
+            raise ValueError(
+                f"YearParams/model mismatch: {len(yps)} != {len(self.provs)}"
+            )
         QX = np.zeros(n)
         QDT = np.zeros(n)
         per = []
         for pm, yp in zip(self.provs, yps):
             wedge = getattr(pm.d, "price_wedge", None)
-            px_loc = px if wedge is None else np.where(px > 0, px + wedge, px)
+            if wedge is None:
+                px_loc = px
+            else:
+                floor = np.maximum(1e-6 * pm.d.PX0[TBASE].to_numpy(), 1e-9)
+                px_loc = np.where(px > 0, np.maximum(px + wedge, floor), px)
+            if not np.isfinite(px_loc).all() or (px_loc[pm.PXFREE] <= 0).any():
+                raise FloatingPointError("non-finite or non-positive provincial price")
             v = pm.forward(px_loc, yp)
+            if not np.isfinite(v["QX"]).all() or not np.isfinite(v["QDT"]).all():
+                raise FloatingPointError("non-finite provincial supply or demand")
             QX += v["QX"]
             QDT += v["QDT"]
             per.append(v)
@@ -67,6 +85,8 @@ class RegionalModel:
         n = self.n
         px = np.zeros(n)
         px[iP] = np.exp(z[:nP])
+        if not np.isfinite(px[iP]).all():
+            return np.full_like(z, 1e100)
         QM = np.zeros(n)
         if qm_fix_vals is not None:
             QM += qm_fix_vals
@@ -88,6 +108,8 @@ class RegionalModel:
 
         F[nP:nP + nM] = fb(qm, gapM)
         F[nP + nM:] = fb(qe, gapE)
+        if not np.isfinite(F).all():
+            return np.full_like(z, 1e100)
         return F
 
     def _jacobian(self, z, F, yps, nat_yp, qm_fix_vals):
@@ -135,9 +157,11 @@ class RegionalModel:
             if not ok:
                 break
             z, F = z_try, F_try
-        nrm = np.linalg.norm(F, np.inf)
-        if nrm > 1e-6:
-            raise RuntimeError(f"regional MCP solve failed: |F|={nrm:.2e}")
+        nrm = float(np.linalg.norm(F, np.inf))
+        if not np.isfinite(nrm) or nrm > tol:
+            raise RuntimeError(
+                f"regional MCP solve failed: |F|={nrm:.2e}, tolerance={tol:.2e}"
+            )
 
         n = self.n
         px = np.zeros(n)

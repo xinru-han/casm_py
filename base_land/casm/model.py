@@ -14,7 +14,7 @@ The reduction is exact: every dropped equation is an =E= definition whose
 left-hand variable appears nowhere else upstream (verified by the
 assertions in Model.__init__).
 
-base_land extension (AGMEMOD-style land closure)
+base_land extension (AGMEMOD-inspired sown-area closure)
 ------------------------------------------------
 AGMEMOD fixes total (agricultural) land exogenously and closes crop
 areas through shares that must add to one; here the same economics is
@@ -27,7 +27,7 @@ and the area supply equation gains a land-rent term
     AC(c) = AA(c) * exp( SUM(cp, EAP(c,cp)*log(PX(cp)))
                          - ELND(c)*log(1+PLAND) )
 
-so a binding land limit raises the shadow rent PLAND until total sown
+so a binding land limit raises the scarcity/rent index PLAND until total sown
 area fits inside ALIM.  With ALIM = None (or slack) PLAND = 0 and the
 model is numerically identical to base/.
 """
@@ -298,6 +298,12 @@ class Model:
     def solve_year(self, yp: YearParams, px0, qm0, qe0, qm_fix_vals=None,
                    tol=1e-10, maxit=80, pland0=0.0):
         """Semismooth Newton with numerical Jacobian and line search."""
+        tol = float(tol)
+        maxit = int(maxit)
+        if not np.isfinite(tol) or tol <= 0:
+            raise ValueError(f"tol must be finite and positive, got {tol!r}")
+        if maxit <= 0:
+            raise ValueError(f"maxit must be positive, got {maxit!r}")
         iP, iM, iE = self._unknown_layout(yp)
         nP, nM, nE = len(iP), len(iM), len(iE)
         haveland = yp.ALIM is not None
@@ -306,10 +312,9 @@ class Model:
                             np.maximum(qe0[iE], 0.0),
                             [max(pland0, 0.0)] if haveland else []])
         F = self.residual(z, yp, qm_fix_vals)
-        best = np.linalg.norm(F, np.inf)
-        for it in range(maxit):
+        for _ in range(maxit):
             nrm = np.linalg.norm(F, np.inf)
-            if nrm < tol:
+            if nrm <= tol:
                 break
             J = self._jacobian(z, F, yp, qm_fix_vals)
             try:
@@ -334,7 +339,7 @@ class Model:
                 break
             z, F = z_try, F_try
         nrm = np.linalg.norm(F, np.inf)
-        if nrm > 1e-7:
+        if not np.isfinite(nrm) or nrm > tol:
             raise RuntimeError(f"MCP solve failed in {yp.t}: |F|={nrm:.2e}")
 
         n = self.n

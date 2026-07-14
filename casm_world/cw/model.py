@@ -1,4 +1,4 @@
-"""SILK-MGA model layer: reduced MCP and world-price solver.
+"""CASM-world model layer: reduced MCP and world-price solver.
 
 Reduction (analogous to the CASM port): the only globally-coupled unknowns
 are the **world prices** ``PRF(i)`` of the traded commodities.  Given PRF,
@@ -9,9 +9,9 @@ gross import/export closure follow, and the world market-clearing condition
 
     sum_r EXP(i,r) = sum_r IMP(i,r)    for every traded i
 
-pins ``PRF(i)``.  We solve that square system with a Newton iteration
-(Fischer–Burmeister is only needed where a gross-flow non-negativity bound
-binds; at/near the benchmark the bounds are slack).
+pins ``PRF(i)``.  We solve that square system with a Newton iteration,
+with the gross-flow complementarity reduced analytically through the GAMS
+``NETERR`` max terms.
 
 All quantities are vectorized over (nI, nR).  Lagged levels enter as data
 (previous-year quantities); the multiplicative intercepts are calibrated so
@@ -43,6 +43,7 @@ class Model:
         self.CRUlag = d.raw[("cru", p)]
         self.CONlag = d.raw[("con", p)]
         self.ESTlag = d.raw[("endstk", p)]           # begin-of-base stock (2022 EOP)
+        self.BEG0 = d.q0["BEG"]                       # reported 2023 opening stock
         self.EST0 = d.q0["END"]                       # base-year ending stock
         self.PRFClag = c.PRF0[:, None] * self._rxch(p)
 
@@ -62,14 +63,24 @@ class Model:
         d = self.d
         rx = np.ones(self.nR)
         for r, ri in d.ri.items():
-            rx[ri] = d.macro["RXCHRATE"].get((r, year), 1.0)
+            key = (r, year)
+            if key not in d.macro["RXCHRATE"]:
+                raise KeyError(f"RXCHRATE missing for {r}/{year}")
+            rx[ri] = d.macro["RXCHRATE"][key]
+        if not np.isfinite(rx).all() or np.any(rx <= 0):
+            raise ValueError(f"invalid RXCHRATE values for {year}")
         return rx
 
     def _region_series(self, sym, year):
         d = self.d
         a = np.zeros(self.nR)
         for r, ri in d.ri.items():
-            a[ri] = d.macro[sym].get((r, year), 0.0)
+            key = (r, year)
+            if key not in d.macro[sym]:
+                raise KeyError(f"{sym} missing for {r}/{year}")
+            a[ri] = d.macro[sym][key]
+        if not np.isfinite(a).all() or np.any(a <= 0):
+            raise ValueError(f"invalid {sym} values for {year}")
         return a
 
     def _crush_ratios(self):
@@ -116,7 +127,8 @@ class Model:
         d, c = self.d, self.c
         rxch = c.rxch
         PRFC = PRF[:, None] * rxch[None, :]
-        PIM = (1.0 + c.Tm + c.Z0 * c.Tm2) * PRFC + c.TRANS[:, None]
+        PIM = ((1.0 + c.Tm + c.Z0 * c.Tm2) * PRFC
+               + c.TRANS[:, None] + c.TSMARKUP)
         PEX = PRFC.copy()
         PDOM = c.theta * PEX + (1.0 - c.theta) * PIM
         PDOM = np.where(c.m_intrd[:, None], PRFC, PDOM)
@@ -246,7 +258,10 @@ class Model:
             CON[d.ii["MLK"], :] = self._milk_con(pr, lag, inter)
             PRD_mlk = PRD[d.ii["MLK"], :]
             # milk & non-traded: consumption pinned to production
-        NET = PRD + self.ESTlag - CON - EST
+        # Opening stock is the preceding solved year's ending stock.  At the
+        # benchmark, where no recursive lag is supplied, use reported BEG0.
+        beg_stock = lag.get("EST", self.BEG0)
+        NET = PRD + beg_stock - CON - EST
         return dict(AHV=AHV, YLD=YLD, PRD=PRD, CRU=CRU, MGN=MGN, FOO=FOO,
                     FEE=FEE, FEES=FEES, FUE=FUE, OTH=OTH, CON=CON, EST=EST,
                     NET=NET, feCost=feCost)
@@ -273,14 +288,18 @@ class Model:
     def _feed(self, PRD, PFE, inter):
         d, c = self.d, self.c
         FEES = np.zeros((self.nI, self.nR))
-        # FEES(feed,meat) = consfee*PRD(meat)*fr(feed,meat)*Π PFE^fedela
+        # FEES(feed,meat) = consfee*PRD(meat)*fr(feed,meat)*Π_j PFE(j)^fedela
         for (feed, meat, r), fr in inter["fr"].items():
             price = 1.0
-            # fedela(meat,feed,feedj,r): own-price approx via feedj=feed
-            e = inter["fedela_own"].get((meat, feed, r), 0.0)
-            if PFE[feed, r] > 0 and e:
-                price = PFE[feed, r] ** e
-            FEES[feed, r] += inter["consfee"] * PRD[meat, r] * fr * price
+            key = (meat, feed, r)
+            for feedj, elasticity in inter["fedela"].get(key, ()):
+                p = PFE[feedj, r]
+                if p <= 0 or not np.isfinite(p):
+                    price = np.nan
+                    break
+                price *= p ** elasticity
+            FEES[feed, r] += (inter["consfee"].get(key, 0.0)
+                              * PRD[meat, r] * fr * price)
         FEE = FEES + inter["FEE_OTH"]
         return FEES, FEE
 
@@ -367,29 +386,36 @@ class Model:
                           0.0)
         inter["consfoo"] = self._solve_int(pcfoo0, raw_foo, c.m_food)
 
-        # feed demand: fr(feed,meat,r)=FEES0/PRD0(meat); own-price fedela
-        fedela_own = {}
+        # Feed demand follows the full GAMS cross-price matrix:
+        # fedela(meat, feed, feedj, region).
+        fedela = {}
         fed = d.ep["FEDELA"]   # (meat,feed,feedj,r)
         for (meat, feed, feedj, r), e in fed.items():
-            if feed == feedj:
-                mi = d.ii.get(meat.upper()); fi = d.ii.get(feed.upper())
-                ri = d.ri.get(r.upper())
-                if None not in (mi, fi, ri):
-                    fedela_own[(mi, fi, ri)] = e
-        # fr folds in the base own-price term so FEES reproduces base:
-        #   FEES = fr*PRD(meat)*PFE(feed)^e  with fr = FEES0/(PRD0*PFE0^e)
+            mi = d.ii.get(meat.upper()); fi = d.ii.get(feed.upper())
+            fji = d.ii.get(feedj.upper()); ri = d.ri.get(r.upper())
+            if (None not in (mi, fi, fji, ri) and e
+                    and q["FEE"][fji, ri] > 0):
+                fedela.setdefault((mi, fi, ri), []).append((fji, e))
         fr = {}
+        consfee = {}
         for (feed, meat, r), sh in self.fdist.items():
             fees0 = q["FEE"][feed, r] * sh
             prd0 = q["PRD"][meat, r]
-            if prd0 > 1e-9:
-                e = fedela_own.get((meat, feed, r), 0.0)
-                pfe0 = pr["PFE"][feed, r]
-                base_price = pfe0 ** e if (pfe0 > 0 and e) else 1.0
-                fr[(feed, meat, r)] = fees0 / (prd0 * base_price)
+            if fees0 > 1e-9 and prd0 > 1e-9:
+                fr[(feed, meat, r)] = fees0 / prd0
+                key = (meat, feed, r)
+                base_price = 1.0
+                for feedj, elasticity in fedela.get(key, ()):
+                    pfe0 = pr["PFE"][feedj, r]
+                    if pfe0 <= 0:
+                        base_price = 0.0
+                        break
+                    base_price *= pfe0 ** elasticity
+                if base_price > 0 and np.isfinite(base_price):
+                    consfee[key] = 1.0 / base_price
         inter["fr"] = fr
-        inter["fedela_own"] = fedela_own
-        inter["consfee"] = 1.0    # folded into fr (base reproduces at consfee=1)
+        inter["fedela"] = fedela
+        inter["consfee"] = consfee
         # FEE_OTH constant = FEE0 - Σ_meat FEES0
         fees0_sum = np.zeros((nI, nR))
         for (feed, meat, r), sh in self.fdist.items():
@@ -476,9 +502,12 @@ class Model:
             exp_beh = c.consexp * np.where(PEX > 0, PEX, 1.0) ** c.expela
         EXP = np.zeros((self.nI, self.nR))
         IMP = np.zeros((self.nI, self.nR))
+        # The max terms are the closed-form NETERR complementarity solution
+        # from bench.gms.  They preserve EXP-IMP=NET when a gross-flow lower
+        # bound binds instead of clipping the residual and losing material.
         # exp2: importer behavioral, export residual
         m = c.exp2
-        IMP[m] = imp_beh[m]
+        IMP[m] = np.maximum(imp_beh[m], -NET[m])
         EXP[m] = NET[m] + IMP[m]
         # expz: import only if net<0
         m = c.expz
@@ -486,43 +515,90 @@ class Model:
         EXP[m] = NET[m] + IMP[m]
         # imp2: exporter behavioral, import residual
         m = c.imp2
-        EXP[m] = exp_beh[m]
+        EXP[m] = np.maximum(exp_beh[m], NET[m])
         IMP[m] = EXP[m] - NET[m]
         # impz: export only if net>0
         m = c.impz
         EXP[m] = np.maximum(0.0, NET[m])
         IMP[m] = EXP[m] - NET[m]
-        # clamp tiny negatives from residual closure
-        EXP = np.where(EXP < 0, 0.0, EXP)
-        IMP = np.where(IMP < 0, 0.0, IMP)
+        # Remove round-off only; the formulas above are nonnegative by
+        # construction and exactly preserve net trade.
+        EXP[np.abs(EXP) < 1e-14] = 0.0
+        IMP[np.abs(IMP) < 1e-14] = 0.0
         return EXP, IMP
 
     # ------------------------------------------------------------------
     def solve_world(self, PRF0=None, lag=None, tol=1e-8, maxit=60):
-        """Newton on world prices for traded commodities: excess(PRF)=0."""
+        """Damped Newton solve for traded-commodity world prices.
+
+        A non-finite evaluation, failed line search, or residual above ``tol``
+        is a hard failure; callers must never recurse on an unconverged year.
+        """
+        try:
+            tol = float(tol)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("tol must be a finite positive number") from exc
+        if not np.isfinite(tol) or tol <= 0:
+            raise ValueError("tol must be a finite positive number")
+        if (isinstance(maxit, (bool, np.bool_))
+                or not isinstance(maxit, (int, np.integer)) or maxit < 0):
+            raise ValueError("maxit must be a nonnegative integer")
+        maxit = int(maxit)
+
         c = self.c
         ti = self.traded_i
         PRF = (c.PRF0.copy() if PRF0 is None else PRF0.copy())
-        for it in range(maxit):
-            v = self.forward(PRF, lag)
+        if PRF.shape != (self.nI,) or not np.isfinite(PRF).all() \
+                or np.any(PRF <= 0):
+            raise ValueError("initial world prices must be finite and positive")
+
+        for steps in range(maxit + 1):
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                v = self.forward(PRF, lag)
             F = v["excess"][ti]
+            if not np.isfinite(F).all():
+                raise RuntimeError("non-finite world-market residual")
             nrm = np.max(np.abs(F))
             if nrm < tol:
+                v["resid"] = float(nrm)
+                v["iters"] = steps
+                return v
+            if steps == maxit:
                 break
             J = self._jac(PRF, ti, lag)
+            if not np.isfinite(J).all():
+                raise RuntimeError("non-finite numerical Jacobian")
             try:
                 dp = np.linalg.solve(J, -F)
             except np.linalg.LinAlgError:
                 dp = np.linalg.lstsq(J, -F, rcond=None)[0]
+            if not np.isfinite(dp).all():
+                raise RuntimeError("non-finite Newton direction")
             step = np.max(np.abs(dp / np.maximum(PRF[ti], 1e-9)))
             if step > 0.5:
                 dp *= 0.5 / step
-            PRF[ti] += dp
-            PRF[ti] = np.maximum(PRF[ti], 1e-6)
-        v = self.forward(PRF, lag)
-        v["resid"] = float(np.max(np.abs(v["excess"][ti])))
-        v["iters"] = it
-        return v
+
+            accepted = False
+            alpha = 1.0
+            for _ in range(16):
+                trial = PRF.copy()
+                trial[ti] = np.maximum(PRF[ti] + alpha * dp, 1e-6)
+                with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                    trial_v = self.forward(trial, lag)
+                trial_f = trial_v["excess"][ti]
+                if np.isfinite(trial_f).all() \
+                        and np.max(np.abs(trial_f)) < nrm:
+                    PRF = trial
+                    accepted = True
+                    break
+                alpha *= 0.5
+            if not accepted:
+                raise RuntimeError(
+                    f"world-price line search failed at residual {nrm:.3e}")
+
+        raise RuntimeError(
+            f"world-price solve did not converge after {maxit} iterations; "
+            f"residual={nrm:.3e}, tolerance={tol:.3e}")
 
     def _jac(self, PRF, ti, lag):
         n = len(ti)
@@ -545,26 +621,22 @@ class Model:
         q = d.q0
         rep = {}
         for key, sym in [("PRD", "PRD"), ("CON", "CON"), ("AHV", "AREA"),
-                         ("EXP", "EXP"), ("IMP", "IMP")]:
+                         ("YLD", "YLD"), ("EXP", "EXP"), ("IMP", "IMP")]:
             a, b = v[key], q[sym]
-            mask = np.abs(b) > 1e-6
-            if mask.any():
-                rep[key] = float(np.max(np.abs((a - b)[mask])))
+            rep[key] = float(np.max(np.abs(a - b)))
         rep["world_excess"] = float(np.max(np.abs(v["excess"][self.traded_i])))
+        rep["trade_identity"] = float(np.max(np.abs(
+            (v["EXP"] - v["IMP"] - v["NET"])[c.m_itrd, :])))
         return rep, v
 
 
 if __name__ == "__main__":
-    import os
-    import warnings
-    warnings.filterwarnings("ignore")
     from cw.data import Data
     from cw.calib import Calibration
-    dirp = os.environ.get("SILK_DIR", "/root/data/CASM/SILK Model/baseline/2027")
-    d = Data(dirp)
+    d = Data()
     c = Calibration(d)
     m = Model(d, c)
     rep, v = m.benchmark()
-    print("SILK benchmark (2023) replication — max abs deviation from base:")
+    print("CASM-world benchmark (2023) replication - max abs deviation from base:")
     for k, val in rep.items():
         print(f"  {k:14s} {val:.3e}")

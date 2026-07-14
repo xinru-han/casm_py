@@ -1,6 +1,6 @@
 # CASM-World Global Agricultural Partial-Equilibrium Joint Model — Technical Report (casm_world)
 
-**Version**: 2026-07 · **Code**: `/root/data/CASM/casm_py/casm_world/` · **Repo**: `git@github.com:xinru-han/casm_py.git` (main, commit ffb17d4)
+**Version**: 2026-07 · **Code**: `/root/data/CASM/casm_py/casm_world/` · **Repo**: `git@github.com:xinru-han/casm_py.git` (main)
 
 ---
 
@@ -16,7 +16,7 @@ Implementation (confirmed with the user): rather than rewriting a world model, w
 - **China data = CASM balance sheets** (0DATA.XLSX 2022/2023 columns);
 - data for the other 12 regions, behavioural elasticities, macro, and tariffs all come from updated PEATSim/SILK-family workbooks.
 
-Pure Python (only `numpy`), base year **2023** (latest complete FAO/PSD year), projection **2024–2035**, ~**1 min** runtime. The codebase is adapted from the **SILK Python port** — PEATSim is SILK's ancestor with the same equation and parameter structure, so the `cw/` layers map one-to-one onto the SILK port.
+Pure Python (with `numpy` and `openpyxl`), base year **2023**, projection **2024–2035**. The codebase is adapted from the **SILK Python port** — PEATSim is SILK's ancestor with the same equation and parameter structure, so the `cw/` layers map one-to-one onto the SILK port.
 
 ---
 
@@ -35,7 +35,7 @@ Pure Python (only `numpy`), base year **2023** (latest complete FAO/PSD year), p
 | Tariffs | Updated `TariffCuts.xlsx` (incl. 2025 current policy) |
 | FAO data | SUA / QCL / FBS bulk data downloaded (`/root/data/CASM/fao_data/`) for cross-checking |
 
-**Region set** (`cw/data.py:REGIONS`): `usa e15 jpn can mex brz arg chn aus nzl kor ind + row`. The world workbook holds 11 further named minor regions (rus ukr tha egy idn irn mys vnm tur phl + its own row), all **folded into ROW** (`ROW_MEMBERS`) at assembly, so CASM-World's ROW is "the whole world minus the 12 named regions".
+**Region set** (`cw/data.py:REGIONS`): `usa e15 jpn can mex brz arg chn aus nzl kor ind + row`. The workbook's 12 other tables (rus **pak** ukr tha egy idn irn mys vnm tur phl + its own row) are all **folded into ROW**. An earlier Python version omitted Pakistan from this aggregation; that data-loss bug is fixed.
 
 **Commodity set** (`cw/data.py:_sets`): 31, ordered `ric whe crn ocg | sbs sbo sbm nbs nbo nbm rbs rbo rbm | ddg eth bdi oto | ctn sug sca sbe | bfv prk plm mlk but che ndm fmk wdm oda` — i.e. grains, the three "seed–oil–meal" complexes (soy/sunflower/rapeseed), biofuels + other oil, cotton/sugar/cane/beet, and meat/milk/dairy.
 
@@ -49,9 +49,9 @@ This is CASM-World's **core departure** from plain PEATSim (`cw/data.py:_china_o
 
 **(1) China's production, consumption, and trade of each commodity all use CASM data.** `CASM_MAP` maps CASM commodities to PEATSim commodities (with caliber conversion); `CASM_QMAP` writes CASM's production QX0 / imports QM0 / exports QE0 / food QDF0 / feed QDL0 / crush QDC0 / area AC0 into the China column item by item; CASM's seed QDS0 / loss QDW0 / other QDO0 / processing QDP0 are folded into "other use" (`CASM_OTH`).
 
-**(2) When CASM disagrees with the world workbook, the production difference is absorbed in reverse by ROW** (world total preserved): for production/area, `ROW = max(ROW − (CASM_new − world_old), 0)`. So after swapping China to CASM caliber, the world's production/area totals match the published figures **to the last digit** — whatever China gains is clawed back from ROW.
+**(2) When CASM disagrees with the world workbook, ROW absorbs the production difference in reverse**: `ROW = ROW − (CASM_new − world_old)`. An infeasible negative ROW now raises rather than being silently clipped and breaking the world total. The 0.70 paddy-to-milled factor applies only to rice quantities, **not harvested area**; corrected China rice area is 28.9491 Mha and yield 4.9957 t/ha.
 
-**(3) The trade difference passes into ROW via the world rebalancing mechanism, and ROW's "other use" closes the account as residual.** China's trade difference is not netted out here item by item; it is left to the **world-trade rebalance** in `_base_process`: compute the global net-export error `werr = ΣEXP − ΣIMP`, add it to ROW's imports, distribute it across ROW's existing food/feed/other/crush/fuel structure in proportion, and let ROW's "other use" absorb the residual so ROW's account closes.
+**(3) Trade differences pass into ROW through world rebalancing.** The code adjusts ROW gross trade by `werr = ΣEXP − ΣIMP`, then scales its food/feed/other/crush/fuel uses. Other use is the first residual; if it would be negative, it is held at zero and positive tracked uses are reduced proportionally. The loader then enforces nonnegative base quantities, every regional commodity material balance, and global trade balance.
 
 **(4) Commodities CASM does not cover keep the world workbook for China**: the sunflower complex (nbs/nbo/nbm), dairy sub-splits (but/che/ndm/fmk/wdm/oda), biofuels (eth/bdi/ddg), and other oil (oto) — CASM does not track these, so the China column keeps its PSD values.
 
@@ -59,12 +59,12 @@ This is CASM-World's **core departure** from plain PEATSim (`cw/data.py:_china_o
 
 | Commodity | Caliber conflict | Handling |
 |---|---|---|
-| Rice | CASM records paddy; PEATSim records milled | **×0.70 → milled** (matches PSD, same-source verified) |
+| Rice | CASM records paddy; PEATSim records milled | **Quantities ×0.70 → milled; harvested area unscaled** |
 | Sugar | CASM sugar-equivalent ≈8 Mt vs PEATSim cane-raw ≈105 Mt | **Not mapped** (`SUGC/SUGB` keep the world workbook; a 13× gap would contaminate the world sugar market) |
 | Raw milk | CASM records dairy imports in raw-milk equivalent and books consumption as food; in PEATSim raw milk is non-tradable and consumption clears through processing (PROCEQ) | **Not mapped** (both productions are same-source consistent at 41.97 Mt; mapping would only break the processing closure) |
 | China seed/loss/processing demand | CASM lists these separately; PEATSim has no counterpart | Folded into "other use" |
 
-**The lag year (2022) account is NOT closed**: the lag year enters only as the lag of the dynamic equations and does not itself participate in the equilibrium solve; its **ending stock must stay equal to the base-year opening stock** (workbook consistency). So for the lag year `_china_override` only recomputes China's consumption total and **does no ROW residual closure**; only the base year closes the account (China ending stock = opening + prd + imp − exp − con, ROW "other use" absorbs the China revision).
+**Lag year (2022)**: the standalone CASM simulation DataFrame starts in 2023, but raw `0data.xlsx` symbols contain 2022. CASM-World now reads those symbols directly and reproduces CASM's area conversion and gross-trade netting; its 2023 extraction differs from the base DataFrame by exactly zero. The lag year supplies dynamics but is not separately ROW-closed, and its ending stock matches 2023 opening stock within `8.88e-16`.
 
 ---
 
@@ -75,7 +75,7 @@ This is CASM-World's **core departure** from plain PEATSim (`cw/data.py:_china_o
 | `cw/gdxxrw.py` + `cw/xls_reader.py` | Excel / BIFF8 reading (pure Python, bundled legacy .xls reader, no xlrd / GAMS gdxxrw needed) |
 | `cw/data.py` | Data layer: 13-region RAWDATA assembly · **CASM China coverage + ROW absorption** · account closure · world-trade rebalance |
 | `cw/calib.py` | Price block, PEATSim elasticities (partial-adjustment scaling), trade partition (exp2/expz/imp2/impz), intercept calibration |
-| `cw/model.py` | Reduced MCP: world price PRF ⊥ global export = import; Newton solve |
+| `cw/model.py` | World clearing, NETERR gross-trade bounds, backtracked Newton solve |
 | `cw/simulate.py` | 2024–2035 recursive dynamics (per-year macro/tariff/lag update, world-price solve) |
 | `run_baseline.py` | Top-level entry: run baseline → long-table CSV + benchmark check |
 
@@ -83,7 +83,7 @@ This is CASM-World's **core departure** from plain PEATSim (`cw/data.py:_china_o
 
 **4.2 Calibration layer `cw/calib.py`** — assembles PEATSim's price-block parameters (tariff wedges, transport, processing/feed price spread FEEDPRFAC, target-price wedge TW, TRQ second-tier tariff Tm2/Z0) and behavioural elasticities (area `yahela`, yield `yldela`, livestock `metelap`, crush `oilela`, food `fodela` + GDP elasticity, feed `fedela`, dairy `daielap`, stocks `ESTELA`, import/export `impela/expela`), applying **partial-adjustment scaling** (lag terms `LAM_*`). The trade partition assigns each (commodity, region) to one of exp2 / expz / imp2 / impz, deciding which side (import or export) is behavioural and which is residual. Base-year world prices `PRF0` are set from 2023 actual prices.
 
-**4.3 Model layer `cw/model.py`** — the reduced MCP (see §5). Contains the full behavioural block: crop area × yield, livestock (with a feed-cost term feCost), oilseed crush → oil/meal, dairy (proportional to raw-milk production), food demand (price × per-capita GDP), feed demand, other use (scaled by total tracked use), and stocks (`EST(t)=EST(t-1)·(PRFC ratio)^ESTELA`). **Intercept calibration** (`_calibrate_intercepts`) makes base prices + lags reproduce every base-year quantity exactly.
+**4.3 Model layer `cw/model.py`** — crop area × yield, livestock with feed cost, crush → oil/meal, dairy, food demand, the **full FEDELA feed cross-price matrix**, other use, and stocks. Net trade uses the preceding solved year's ending stock as opening stock. Gross trade follows the closed-form GAMS `NETERR` max rules, preserving `EXP−IMP=NET` even when a bound binds.
 
 **4.4 Dynamic layer `cw/simulate.py`** — recursive: `set_year` swaps macro/exchange/tariffs, the previous year's production/yield/crush/consumption/stock become this year's lags, `solve_world` back-solves this year's world prices, rolling to 2035.
 
@@ -95,7 +95,7 @@ The **reduction strategy** is identical to the SILK port: the only globally-coup
 
 Given a set of world prices PRF:
 
-1. **Price block, forward** (`_prices`): each region's import parity `PIM=(1+tariff+TRQ)·PRFC+transport`, export price `PEX=PRFC`, domestic price `PDOM=θ·PEX+(1−θ)·PIM` (trade shares θ fixed at base), consumer price `PCN`, feed price `PFE`, producer price `PPR=PDOM+target-price wedge`;
+1. **Price block, forward** (`_prices`): `PIM=(1+tariff+TRQ)·PRFC+transport+TSMARKUP`, `PEX=PRFC` (the GAMS baseline sets `expSub=0`), then `PDOM`, `PCN`, `PFE`, and `PPR`;
 2. **Supply/demand, forward** (`_quantities`): each region's area/yield/production, livestock, crush, dairy, food/feed/other/stock all follow in closed form from the price block;
 3. **Net trade and gross closure** (`_trade`): net export `NET=PRD+opening stock−consumption−ending stock`, split into gross EXP and gross IMP by the exp2/expz/imp2/impz partition;
 4. **World-clearing residual**: `excess(i)=Σ_r EXP(i,r) − Σ_r IMP(i,r)`.
@@ -106,7 +106,7 @@ $$
 \sum_r EXP(i,r) = \sum_r IMP(i,r) \quad \perp \quad PRF(i), \qquad \forall\ \text{traded commodity } i
 $$
 
-forms a **square system** (26 equations, 26 PRF), solved by **Newton iteration** (`solve_world`): numerical Jacobian (forward difference), `np.linalg.solve` for the step, step-length damping (per-step relative change ≤50%), price floor 1e-6. Fischer–Burmeister complementarity is only needed where a gross-flow non-negativity bound binds; near the benchmark all bounds are slack, so plain Newton converges.
+forms a **square system** (26 equations, 26 PRF), solved by damped Newton: numerical Jacobian, linear solve/least-squares fallback, 50% relative-step cap, price floor, and up to 16 backtracking trials. Gross-flow complementarity is eliminated analytically by the piecewise `NETERR=max(...)` rules. Non-finite evaluations, line-search failure, and iteration exhaustion raise; an unconverged year is never passed into recursion.
 
 **Why this reduction works**: given world prices, each region's price block, supply/demand, and net trade are all **forward-computable** closed-form functions with no other global coupling — the only thing tying the regions together is "global exports must equal global imports". So the tens of thousands of region-level equations collapse to a solve over just ~26 world prices — precisely the generalisation to the world level of the CASM Python port's "the unknowns are only PX" idea.
 
@@ -124,21 +124,22 @@ forms a **square system** (26 equations, 26 PRF), solved by **Newton iteration**
 | Imports IMP | ~1e-13 |
 | Exports EXP | ~1e-13 |
 | World clearing excess | ~1e-13 |
+| Gross-trade identity EXP−IMP−NET | 1.42e-14 |
 
-**World trade balance**: after ROW rebalancing, the global export−import residual across all 31 commodities is **7e-15**.
+**World trade balance**: after ROW rebalancing, the maximum global export−import residual is **1.42e-14**.
 
-**Recursive projection 2024–2035**: every year converges, world clearing ~1e-13, **3–4 Newton iterations** per year.
+**Recursive projection 2024–2035**: every year converges in **4–5 Newton iterations**; maximum world-clearing residual is **6.82e-9** and the largest annual `EXP−IMP=NET` error is **1.42e-14**. All arrays are finite and gross trade is nonnegative.
 
 **China trajectory (CASM caliber, 2023→2035)**:
 
 | Variable | 2023 | 2035 |
 |---|---|---|
-| Soybean imports | 98 Mt | 106 Mt |
-| Corn imports | 27 Mt | 37 Mt |
-| Wheat imports | 12 Mt | 21 Mt |
-| Pork production | 58 Mt | 70 Mt |
+| Soybean net imports | 98.49 Mt | 101.96 Mt |
+| Corn net imports | 27.12 Mt | 24.82 Mt |
+| Wheat net imports | 11.89 Mt | 28.84 Mt |
+| Pork production | 57.94 Mt | 70.90 Mt |
 
-Directions and magnitudes match the single-region CASM and the USDA/OECD outlooks, and these import increments now transmit through world prices onto exporters' planting decisions.
+These are mechanical model-baseline results, not an externally validated forecast. The endogenous world prices transmit the resulting net-trade changes to other regions.
 
 ---
 
@@ -147,8 +148,7 @@ Directions and magnitudes match the single-region CASM and the USDA/OECD outlook
 The current version reaches a **reproducible-baseline, year-by-year-convergent** state, but before formal policy simulations the following are held at simplified settings and need to be activated/refined first:
 
 - **Biofuel / sugar / OTO / DDG production held at base** (`PRD0`, not price-responsive); fuel demand `FUE` is likewise held at base. A biofuel/sugar policy needs its price-response block wired in.
-- **Feed demand uses own-price elasticity** (`fedela_own`, only the diagonal feed=feedj term), without the full cross-substitution terms; fine feed-substitution scenarios need the full cross matrix expanded.
-- **Target-price wedge TW and TRQ-quota complementarity inactive** (baseline runs unconstrained); US/China target-price or TRQ policies need the complementarity conditions activated.
+- **Target-price wedge TW is inactive**. Base TRQ regimes, including GAMS fractional `Z0` values for exactly binding quotas, are reproduced; projection-period `Z0` is fixed rather than switching endogenously with imports.
 - **The China module currently uses CASM data + PEATSim China elasticities**: China's *data* come from CASM, but China's *behavioural equations* (area/yield/demand responses) are still PEATSim's China elasticities. If China's behaviour should be **fully governed by CASM equations** (CASM's own supply/demand functions and policy closures), do a **CASM ↔ world-price iterative coupling** like the beef-simulation interface: the world model clears to world prices → feed them to CASM to solve China's equilibrium → China's net trade goes back to the world model → iterate to consistency. This architecture is reserved — and **is exactly what the later `casm_prov/prov_world.py` (provincial CASM ↔ world) actually implemented**.
 
 ---
@@ -164,7 +164,7 @@ The current version reaches a **reproducible-baseline, year-by-year-convergent**
 | `cw/xls_reader.py` | Pure-Python BIFF8/.xls reader (no xlrd dependency) |
 | `cw/data.py` | Data layer: 13-region RAWDATA assembly · **CASM China coverage + reverse ROW absorption** · account closure · world-trade rebalance |
 | `cw/calib.py` | Calibration layer: price-block parameters · PEATSim elasticities (partial-adjustment scaling) · trade partition · base-year world prices |
-| `cw/model.py` | Model layer: full behavioural block · intercept calibration · reduced MCP (PRF ⊥ global clearing) · Newton solve · benchmark check |
+| `cw/model.py` | Core behavioural block · NETERR bound closure · backtracked Newton solve · benchmark check |
 | `cw/simulate.py` | Dynamic layer: 2024–2035 recursion (per-year macro/tariff/lag → world-price solve) |
 | `docs/TECHNICAL_REPORT.zh.md` / `.en.md` | This technical report (Chinese / English) |
 
@@ -179,6 +179,6 @@ python3 run_baseline.py     # baseline 2024–2035 (~1 min), output CSV + benchm
 python3 -m cw.data          # data layer only: world balance & China coverage check (prints China base + largest adjustments)
 ```
 
-Dependency: `numpy`. No GAMS / xlrd needed (bundled pure-Python legacy .xls reader).
+Dependencies: `numpy`, `openpyxl`. No GAMS / xlrd is needed. Input paths can be overridden with `CASM_DIR`, `SILK_DIR`, `PEATSIM_DIR`, and `CASM_WORLD_XLSX`.
 
 **Related modules**: `base/` (CASM Python single-region China baseline) · `casm_prov/` (provincial CASM, whose `prov_world.py` implements the provincial CASM ↔ world-price iterative coupling described in §7 above) · upstream lineage: USDA ERS PEATSim → SILK → SILK Python port → this model.

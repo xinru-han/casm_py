@@ -141,6 +141,10 @@ class Calibration:
         PRF0 = np.zeros(d.nI)
         for c, i in d.ii.items():
             PRF0[i] = bp.get((base, c), 0.0) / 1000.0
+        if not np.isfinite(PRF0).all() or np.any(PRF0 <= 0):
+            missing = [d.I[i] for i in np.where(
+                (~np.isfinite(PRF0)) | (PRF0 <= 0))[0]]
+            raise ValueError(f"invalid base world prices: {missing}")
         self.PRF0 = PRF0
         # real exchange rate (r,)
         rx = np.ones(d.nR)
@@ -160,6 +164,7 @@ class Calibration:
                 TRANS[d.ii[_up(c)]] = v
         self.TRANS = TRANS
         tsmk = self._par2(d.ep["TSMARKUPB"])
+        self.TSMARKUP = tsmk
         # consumer tax & quota from policy(i,r,field)
         pol = d.ep["POLICY"]
         Tc = np.zeros((d.nI, d.nR))
@@ -174,9 +179,28 @@ class Calibration:
                 quota[ii, rr] = v / 1000.0     # same /1000 scaling as quantities
         self.Tc = Tc
         self.quota = quota
-        # TRQ regime indicator Z0: 1 above quota (or quota==0), else 0
+        # TRQ regime indicator Z0.  The fractional values reproduce the
+        # benchmark regimes hard-coded in bench.gms when imports sit exactly
+        # on a quota; values clearly below/above quota remain 0/1.
         IMP0 = q["IMP"]
-        Z0 = np.where((quota <= 0) | (IMP0 > quota), 1.0, 0.0)
+        Z0 = np.where(IMP0 > quota, 1.0, 0.0)
+        overrides = {
+            ("OCG", "JPN"): 0.35, ("BUT", "JPN"): 0.95,
+            ("CHE", "MEX"): 0.05, ("NDM", "MEX"): 0.05,
+            ("WDM", "MEX"): 0.05, ("SUG", "USA"): 0.85,
+            ("BUT", "USA"): 0.7898, ("CHE", "USA"): 0.4224,
+            ("NDM", "USA"): 1.0, ("WDM", "USA"): 0.8426,
+            ("PLM", "CAN"): 0.2, ("BUT", "CAN"): 0.5,
+            ("CHE", "CAN"): 0.5, ("NDM", "CAN"): 0.5,
+            ("WDM", "CAN"): 0.5, ("RIC", "KOR"): 0.99,
+            ("NDM", "KOR"): 0.95,
+        }
+        for (commodity, region), value in overrides.items():
+            if commodity in d.ii and region in d.ri:
+                Z0[d.ii[commodity], d.ri[region]] = value
+        Z0[quota <= 0] = 1.0
+        Z0[IMP0 + 1e-5 < quota] = 0.0
+        Z0[IMP0 - 1e-5 > quota] = 1.0
         self.Z0 = Z0
 
         self.PIM0 = (1.0 + Tm + Z0 * Tm2) * self.PRFC0 + TRANS[:, None] + tsmk
@@ -245,12 +269,13 @@ class Calibration:
     def _intercepts(self):
         """Multiplicative intercepts calibrated so equations reproduce base.
 
-        Uses the base(2023)/prev(2022) ratio in the lagged terms, which embeds
-        the one-year growth as the perpetual baseline trend (GAMS behavior).
+        The previous-year levels enter the calibrated partial-adjustment terms;
+        their influence decays recursively rather than repeating one growth
+        rate forever.
         """
         d = self.d
         q = d.q0
-        b, p = d.base, d.prev
+        p = d.prev
         AREA0, PRD0, YLD0 = q["AREA"], q["PRD"], q["YLD"]
         AREAp = d.raw[("area", p)]
         PRDp = d.raw[("prd", p)]
@@ -309,8 +334,6 @@ class Calibration:
 
 if __name__ == "__main__":
     import os
-    import warnings
-    warnings.filterwarnings("ignore")
     from silk.data import Data
     dirp = os.environ.get("SILK_DIR", "/root/data/CASM/SILK Model/baseline/2027")
     d = Data(dirp)

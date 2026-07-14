@@ -6,9 +6,9 @@
 
 ## 1. Background and Objective
 
-CASM (China Agricultural Sector Model) is a **recursive-dynamic, partial-equilibrium, trade** model of China's agricultural sector. The original is written in GAMS (`CASM20260514`, v2.2.8) and solves a mixed complementarity problem (MCP) with PATH: base year 2025, recursive projection 2026–2035, covering production, demand, trade and prices for 15 agricultural commodities.
+CASM (China Agricultural Sector Model) is a **recursive-dynamic, partial-equilibrium, trade** model of China's agricultural sector. The original is written in GAMS (`CASM20260514`, v2.2.8) and solves a mixed complementarity problem (MCP) with PATH: base year 2025 and recursive projection 2026–2035. The workbook contains 47 commodity labels; 29 commodities are active market-clearing rows, including 15 crops with area equations.
 
-This module, `base/`, is a **line-by-line Python port** of that GAMS version, and it is the **authoritative baseline** for the entire `casm_py` repository — every other module (`base_land/` national cropland constraint, `grid/` gridded land competition, `casm_prov/` provincial model, the `casm-world` joint model, etc.) builds on top of `base/`. This report is therefore the **canonical reference** for the CASM Python family.
+This module, `base/`, is an **equation-consistent Python port** of that GAMS version, and it is the **authoritative baseline** for the entire `casm_py` repository — every other module (`base_land/` national sown-area constraint, `grid/` gridded land competition, `casm_prov/` provincial model, the `casm-world` joint model, etc.) builds on top of `base/`. This report is therefore the **canonical reference** for the CASM Python family.
 
 There is exactly one objective, and it has been met:
 
@@ -42,7 +42,7 @@ EST0('COTT',T) = SUGA0('ENDSTK',T)
 YC0('SUGB')    = QX0('SUGC') / AC0('SUGB')
 ```
 
-The first assigns cotton end-stocks to cane-sugar end-stocks; the second computes SUGB (sugar-crop) yield from beet-sugar (SUGC) output divided by SUGB area. This is how the GAMS is written, and the Python copies it verbatim to keep the numbers identical.
+The first writes the sugar (`SUGA`) end-stock observation into cotton (`COTT`); the second computes sugar-beet (`SUGB`) yield using sugar-cane (`SUGC`) production divided by beet area. This is how the GAMS is written, and the Python copies it verbatim to keep the numbers identical.
 
 ---
 
@@ -109,7 +109,7 @@ Oil (`COIL`) and meal (`CMEAL`) output does not run through area–yield but is 
 - feed demand only appears for `CFEED` commodities, crush demand only for oilseeds;
 - no elasticity may point at a commodity whose price is zero (`~PXFREE`).
 
-These assertions fire at import time, effectively turning "GAMS↔Python structural alignment" into a runtime check.
+These assertions run when `Model` is constructed, turning "GAMS↔Python structural alignment" into an explicit runtime check.
 
 ---
 
@@ -120,10 +120,10 @@ GAMS solves the above MCP with **PATH**. The Python port does not reproduce PATH
 **Residual construction**: the unknowns are solved in log-price space `z=[log PX, QM, QE]` (keeping prices strictly positive). The market-clearing residual is simply `(QX+QM−QE−QDT)/scale_q`; the two complementarity conditions are smoothed with the Fischer–Burmeister function:
 
 $$
-\phi(a,b) = \sqrt{a^2+b^2+\varepsilon} - a - b, \qquad \phi(a,b)=0 \iff a\ge 0,\ b\ge 0,\ ab=0
+\phi_\varepsilon(a,b) = \sqrt{a^2+b^2+\varepsilon} - a - b
 $$
 
-using `(QM, import-parity gap)` and `(QE, export-parity gap)` as the `(a,b)` pairs, turning the KKT complementarity conditions into a set of smooth equalities. Residuals are divided by `scale_q/scale_p` for pure dimensional conditioning (this does not change the solution).
+using `(QM, import-parity gap)` and `(QE, export-parity gap)` as the `(a,b)` pairs. The unsmoothed function (`ε=0`) is exactly equivalent to non-negativity and complementarity; the code uses `ε=1e-24`, so it solves an immaterial numerical smoothing (`ab≈ε/2`) rather than claiming literal equality at machine precision. Residuals are divided by `scale_q/scale_p` for dimensional conditioning.
 
 **Newton iteration**: numerical Jacobian (forward difference, step `1e-7·max(1,|z_j|)`) + line search (Armijo-type, accepting either a 2-norm or an infinity-norm decrease), with the log-price step capped at `2.0` to prevent runaway. Convergence criterion `|F|_∞ < 1e-10`; a final `|F|>1e-7` raises an error.
 
@@ -163,9 +163,11 @@ Overridable growth rates (dimensions as in GAMS, all percent/year):
 | `POPHGR0` | Population growth | H×T |
 | `INCPCGR0` | Per-capita income growth | H×T |
 | `GDPGR0` | GDP growth | T |
-| `EXCHGR0` | Exchange-rate growth | T |
+| `EXCHGR0` | Exchange-rate growth | BVAR×T (normally key `("USD", year)`) |
 
 **Recursive mechanism**: the `Growth` class loads the growth-rate tables from `2SIMULATION.XLSM`; `overrides` rewrite the relevant cells in place after loading — matching `SIM1.GMS`'s modification of the BASE assumptions verbatim. In the projection loop `for t in TC` (2026–2035), each exogenous parameter is recurred from the previous year's value times `(1+growth rate)`, then that year's MCP is solved.
+
+The override interface validates the scenario, symbol, key dimensionality and the actual commodity/year domain loaded from `2SIMULATION.XLSM`; misspelled keys therefore cannot be inserted and then silently ignored by the projection loop. It also rejects non-finite rates and rates `<= -100%`, which would make a recursively positive level zero or negative. `MMGR0` is loaded by the source GAMS but never applied in `BASE.GMS`; it is therefore explicitly rejected rather than silently accepted as an ineffective override.
 
 **Return value**: `run_base` returns `(d, cal, m, res)`, where `res[name][t]` holds all yearly variables (`QX, AC, YC, QM, QE, QDF, QDFH, QDFHPC, QDL, QDS, QDP, QDC, QDO, QDW, STV, QDT, PX, PD, QDFPC` plus `POPH/INCPC/GDPT`). `casm.output.Output(...).all_sheets()` organises any run into the `3RESULTCOM` result tables as a dict of DataFrames — the exact interface a planned web frontend needs.
 
@@ -179,13 +181,13 @@ Three layers of checking, all passing:
 
 **Solve layer (11 MCP solves)**: base year 2025 + projection 2026–2035, **all 11 solves converge**, each year at `|F|<1e-10`; the GAMS `CASM.lst` likewise shows 11× `MODEL STATUS 1 Optimal`, one-to-one per year.
 
-**Result layer (compare.py cell-by-cell)**: `compare.py` compares **55 result tables cell-by-cell** against `3RESULTCOM.XLSX`; **all 8798 cells match**, maximum deviation **1.7e-07** (= solver convergence tolerance, not model error).
+**Result layer (compare.py cell-by-cell)**: `compare.py` compares **53 result tables cell-by-cell** against `3RESULTCOM.XLSX`; **all 8798 reference cells match**, maximum deviation **1.74e-07** (= solver convergence tolerance, not model error). A missing reference cell, non-finite result, changed reference-cell count or numerical difference makes the command fail with a non-zero exit status.
 
 | Layer | What is checked | Result |
 |---|---|---|
 | Data | QBA10 balance check | Matches GAMS (POTA −14.7, rest ~1e-12) |
 | Solve | 11 MCP solves (2025 + 2026–2035) | All converge, `|F|<1e-10`; GAMS 11× Optimal |
-| Result | 55 tables / 8798 cells | All match, max deviation 1.7e-07 |
+| Result | 53 tables / 8798 cells | All match, max deviation 1.74e-07 |
 
 ---
 
@@ -194,7 +196,7 @@ Three layers of checking, all passing:
 - **`base/` deliberately does a faithful port only**: no total-land constraint, no spatial competition, no provincial disaggregation — nothing absent from GAMS. This is a design choice — it preserves cell-by-cell comparability with GAMS and leaves "more realistic" extensions to downstream modules.
 - **National, single-region**: one national market, no inter-provincial differences, no inter-provincial transport. Provincial demand is served by `casm_prov/`.
 - **Area response has no geographic landing**: area comes from a log-linear EAP response and cannot say where expansion draws land from or which crop it displaces. Spatial competition is added by `grid/`.
-- **No total-land rigidity**: each crop's area responds to prices independently; total cropland has no ceiling. The national cropland constraint is added by `base_land/`.
+- **No total-sown-area rigidity**: each crop's area responds to prices independently; aggregate sown area has no ceiling. The national sown-area constraint is added by `base_land/`.
 - **Two GAMS quirks preserved verbatim** (§2's `EST0` / `YC0('SUGB')`): faithful reproduction of GAMS behaviour; if the upstream GAMS is corrected, the Python must follow.
 - **World prices exogenous**: `PWE/PWM` evolve by exogenous growth rates; China does not affect world prices. Endogenising the world side is added by the `casm-world` joint model.
 
@@ -202,7 +204,7 @@ How downstream modules relate to this one:
 
 | Module | What it adds on top of `base/` |
 |---|---|
-| `base_land/` | National total-cropland constraint (AGMEMOD-style `ALIM⊥PLAND`) |
+| `base_land/` | National total-sown-area constraint (AGMEMOD-inspired `ALIM⊥PLAND`) |
 | `grid/` | 5-arcmin gridded spatial land competition for the four major crops (SPAM+GAEZ) |
 | `casm_prov/` | 31-province disaggregation, three-tier province↔nation↔world coupling |
 | `casm-world` | Joint with the PEATSim world model, world prices endogenous |
@@ -227,4 +229,4 @@ How downstream modules relate to this one:
 
 **Dependencies**: `numpy pandas openpyxl` (Python ≥3.10). The GAMS data directory defaults to `/root/data/CASM/CASM20260514`, overridable via the `CASM_DIR` env var. **No GAMS installation required.**
 
-**Related modules**: `base_land/` (national cropland constraint) · `grid/` (gridded land competition) · `casm_prov/` (provincial CASM) · `casm-world` (China+world joint model) — all built on this `base/` module.
+**Related modules**: `base_land/` (national total-sown-area constraint) · `grid/` (gridded land competition) · `casm_prov/` (provincial CASM) · `casm-world` (China+world joint model) — all built on this `base/` module.

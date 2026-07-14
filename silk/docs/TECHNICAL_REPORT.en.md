@@ -8,7 +8,7 @@
 
 SILK-MGA (SILK Model for Global Agriculture) is a GAMS-written global agricultural partial-equilibrium model: 24 regions, 31 commodities, cleared on the world market in **net-trade** form — one world price per commodity, pinned by "global exports = global imports". This project ports it **independently** to Python, following the earlier CASM Python-port methodology (a three-stage data / calibration / model layering, with the MCP reduced to a minimal-unknowns Newton solve), and moves the base year from the original GAMS 2022 forward to **2023**, with projection over **2024–2035**.
 
-**Standalone by design** (confirmed with the user): SILK runs as an **independent model** and is **not linked with CASM**. It carries its own complete data-reading, calibration, solve, and recursive-projection pipeline, depends only on `numpy` for input, and needs no xlrd / GAMS / LibreOffice. The original GAMS source lives under `/root/data/CASM/SILK Model/baseline/2027/`.
+**Standalone by design** (confirmed with the user): SILK runs as an **independent model** and is **not linked with CASM**. It carries its own complete data-reading, calibration, solve, and recursive-projection pipeline, depends on `numpy` and `openpyxl`, and needs no xlrd / GAMS / LibreOffice. The original GAMS source lives under `/root/data/CASM/SILK Model/baseline/2027/`.
 
 > **Note**: SILK is the **ancestor structure** reused by CASM-World's PEATSim world block. CASM-World's world-side block inherits the price-block formulas, trade partition, and world-clearing logic documented here; this report therefore also serves as a reference for understanding the CASM-World world side. The two coexist in this repo (this `silk/` is the standalone version; CASM-World is the linked version).
 
@@ -76,39 +76,31 @@ Given `PRF`, everything follows **forward in closed form**:
 
 1. **Price block** (`_prices`, trade shares θ fixed at base):
    - local-currency world price `PRFC = PRF · rxch`;
-   - import parity `PIM = (1 + Tm + Z0·Tm2)·PRFC + TRANS` (tariff, over-quota TRQ tier Z0, transport factor);
+   - import parity `PIM = (1 + Tm + Z0·Tm2)·PRFC + TRANS + TSMARKUP`;
    - export price `PEX = PRFC`;
    - domestic price `PDOM = θ·PEX + (1−θ)·PIM` (non-traded: `PDOM = PRFC`);
    - consumer price `PCN = (1 + Tc)·PDOM`, feed price `PFE = PCN + FEEDPRFAC·(PRFC − PCN)`, producer price `PPR = PDOM + TW0`.
-2. **Supply/demand quantities** (`_quantities`): crop area × yield, meat / milk supply (with feed cost), oilseed crush → oil / meal, dairy, food demand (with GDP elasticity), feed demand, other use, stocks and consumption, hence net trade `NET`.
-3. **Gross-trade closure** (`_trade`): a four-way partition splits net trade into imports/exports — `exp2` (importer behavioral, export residual), `expz` (import only if net < 0), `imp2` (exporter behavioral, import residual), `impz` (export only if net > 0).
+2. **Supply/demand quantities** (`_quantities`): crop area × yield, meat / milk supply (with feed cost), oilseed crush → oil / meal, dairy, food demand (with GDP elasticity), the full `FEDELA(meat,feed,feedj,r)` feed cross-price matrix, other use, stocks and consumption, hence net trade `NET`.
+3. **Gross-trade closure** (`_trade`): the four-way partition uses the closed-form max rules implied by GAMS `NETERR` complementarity when a gross flow reaches zero, preserving `EXP−IMP=NET` exactly.
 4. **World clearing**: for each traded i, `Σ_r EXP(i,r) − Σ_r IMP(i,r) = 0`, complementary to `PRF(i)`.
 
-This square system is solved on `PRF` by **Newton** (`solve_world`): a numerical Jacobian (forward difference) + linear solve with least-squares fallback + step damping (scaled when the relative step exceeds 0.5) + a price floor. Regions are computed **in parallel** via `(nI, nR)` vectorized arrays. Semismooth (Fischer–Burmeister) treatment is needed only where a gross-flow non-negativity bound binds; near the base the bounds are slack. `set_year()` swaps the per-year macro (POP / RGDP / exchange rate) and tariffs, while the intercepts stay at their base calibration — supporting the year-by-year recursion.
+This square system is solved on `PRF` by **damped Newton**: numerical Jacobian, linear solve/least-squares fallback, 50% relative-step cap, price floor, and up to 16 backtracking trials. Gross-flow complementarity is eliminated analytically through `NETERR=max(...)`. Non-finite evaluations, line-search failure, and iteration exhaustion raise, so an unconverged year is never passed into recursion.
 
 **Key model quirks / conventions**:
 - **units ÷1000**: world prices and quotas are divided by 1000, matching GAMS;
-- **intercepts embed the 2022→2023 trend**: lag terms use the base(2023)/prev(2022) ratio, baking that one-year growth in as a **perpetual baseline trend** (replicating GAMS behavior);
+- **partial adjustment, not perpetual growth extrapolation**: intercepts make the 2022 lag and base prices reproduce 2023; later lagged levels create decaying persistence rather than mechanically repeating the full 2022→2023 growth rate;
 - **milk (MLK) ∈ meat set**, with the milk price hard-coded as `0.9·(butter/21.80 + ndm/10.59)`, deriving `FMK = MLK/0.9` and `ODA = MLK·5/0.9`;
 - **feCost uses base-year feed quantity**: the meat-supply feed-cost term weights base `FEES0` by the current feed price;
 - **ROW is an ordinary region**: after world rebalancing, ROW is solved on equal footing with the other 23 regions;
-- **NETERR trade-bound corrections omitted**: harmless near the base; needed only when a region's gross trade hits zero (see §7).
+- **stock recursion**: base opening stock and 2022 ending stock differ by at most `8.88e-16`; projections use the prior solved ending stock as both current opening stock and stock-equation lag.
 
 ---
 
 ## 6. Validation
 
-**2023 benchmark reproduction**: at base prices with the previous-year lag, `forward(PRF0)` reproduces **production / consumption / area / imports / exports / world-clearing all to machine precision (~1e-13)**, meeting the GAMS benchmark standard (`objval ≤ 1e-7`). `benchmark()` reports the max absolute deviation symbol by symbol.
+**2023 benchmark reproduction**: maximum quantity deviation is **1.14e-13**, world-clearing error **4.26e-14**, and gross-trade identity error **6.22e-15**.
 
-**Solver robustness**: starting from world prices perturbed by **±20%**, Newton **converges in 7 steps** (residual 8.5e-14), exactly recovering the benchmark — evidence that the world-price system is well-conditioned and the Jacobian reliable.
-
-**Recursive projection 2024–2035**: all years converge (world-clearing ~1e-10, 3–4 iterations per year). China's trajectory is economically sensible:
-
-- **deepening soybean import dependence** (~112 → 125 Mt);
-- **grains near self-sufficiency**;
-- **growing meat imports**.
-
-**Size**: `gdxxrw / xls_reader / data / calib / model / simulate` total about **1800 lines** (measured 1794).
+**Recursive projection 2024–2035**: every year converges in **4–5 iterations**; maximum world-clearing residual is **6.87e-9**, annual `EXP−IMP=NET` error stays below **7.11e-15**, all arrays are finite, and gross trade is nonnegative. China's mechanical baseline moves soybean net imports from 111.93 to 115.62 Mt, maize net imports from 27.12 to 17.81 Mt, and pork net imports from 1.84 to 11.02 Mt. These are calibrated-model results, not an externally validated forecast.
 
 ---
 
@@ -117,9 +109,8 @@ This square system is solved on `PRF` by **Newton** (`solve_world`): a numerical
 The following are already exact under benchmark reproduction, but can be made more behavioral for policy-oriented, richer projections:
 
 - **Biofuel (ETH / BDI / DDG) and sugar (SUG) production, and OTO (byproduct oil), are held at base** (calibrated constants, not yet price-responsive). The core grains / oilseeds / oil-meal / meat / dairy / crush blocks are **fully behavioral**.
-- **Feed demand uses own-price `fedela` only** (own-price approximation), not the full cross-price matrix.
 - **Target-price wedges `TW0 = 0`**: the baseline benchmark carries no target-price support wedge; wiring it in via `PPR = PDOM + TW0` lets the model carry producer-support policy.
-- **NETERR trade-bound corrections omitted**: harmless near the base; when a region-commodity's gross trade is pushed to zero / a bound, the non-negativity floor needs semismooth treatment, else the residual closure may clip a small negative.
+- **TRQ regimes**: benchmark fractional `Z0` values match GAMS, but projection-period `Z0` remains fixed instead of switching endogenously with imports.
 
 ---
 
@@ -146,6 +137,6 @@ python3 -m silk.model          # verify 2023 benchmark reproduction only
 python3 -m silk.simulate       # recursive projection + China trajectory summary
 ```
 
-Depends only on `numpy`. The SILK data directory defaults to `/root/data/CASM/SILK Model/baseline/2027`, overridable via `SILK_DIR`.
+Depends on `numpy` and `openpyxl`. The SILK data directory defaults to `/root/data/CASM/SILK Model/baseline/2027`, overridable via `SILK_DIR`.
 
 **Related modules**: `base/` (CASM Python baseline, source of the port methodology) · CASM-World (the China + world linked version reusing the SILK structure; this `silk/` is the standalone version)

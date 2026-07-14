@@ -19,11 +19,6 @@ import time
 import numpy as np
 import pandas as pd
 
-for p in ("/root/data/CASM", "/root/data/CASM/casm_python",
-          "/root/data/CASM/casm_world"):
-    if p not in sys.path:
-        sys.path.insert(0, p)
-
 from casm_prov.prov_world import Integrated
 from casm_prov.prov_reader import province_files
 from casm_prov import prov_output as po
@@ -82,7 +77,7 @@ def main(only=None):
         i = idx[code]
         rows = {p: [res["nrt"][p][t][i] for t in YEARS] for p in integ.pnames}
         df = pd.DataFrame(rows, index=YEARS).T
-        df.loc["全国合计"] = df.sum(axis=0)
+        df.loc["全国合计(数值误差应≈0)"] = df.sum(axis=0)
         return df
     with pd.ExcelWriter(os.path.join(OUT, "净调运矩阵.xlsx"), engine="openpyxl") as xw:
         for code in ["RICE", "WHEA", "MAIZ", "SOYS", "PIGM", "CATM", "VEGT"]:

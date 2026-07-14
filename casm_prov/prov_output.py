@@ -2,7 +2,8 @@
 
 Produces, from ``run_regional``'s result dict:
   * per-province indicator tables (commodity x year), incl. the endogenous
-    net interprovincial transfer 净调运 (= QDT_p - QX_p, +ve = net inflow);
+    net interprovincial transfer 净调运
+    (= QDT_p + QE_p - QX_p - QM_p, +ve = net inflow);
   * national pool aggregates;
   * per-commodity 净调运 matrices (province x year).
 
@@ -13,6 +14,10 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+
+from casm_prov.paths import BASE_PY, add_code_path
+
+add_code_path(BASE_PY)
 
 from casm.data import TBASE, TC
 
@@ -97,5 +102,5 @@ def nrt_matrix(out, code):
     i = {c: k for k, c in enumerate(C)}[code]
     rows = {p: [out["nrt"][p][t][i] for t in YEARS] for p in out["pnames"]}
     df = pd.DataFrame(rows, index=YEARS).T
-    df.loc["全国合计(≈净进口)"] = df.sum(axis=0)
+    df.loc["全国合计(数值误差应≈0)"] = df.sum(axis=0)
     return df

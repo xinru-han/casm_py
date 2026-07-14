@@ -14,6 +14,7 @@ from .model import Model, YearParams
 _GR_SYMBOLS = ("INCPCGR0 POPHGR0 AYGR0 AAGR0 MMGR0 GDPGR0 PWMGR0 PWEGR0 "
                "IOSTVGR0 EXCHGR0 APGR0 ASMGR0 AFEGR0 IOMEALGR0 IOXWGR0 "
                "AFHGR0 ASUGGR0").split()
+_OVERRIDABLE = set(_GR_SYMBOLS) - {"MMGR0"}  # loaded by GAMS but never applied
 
 
 class Growth:
@@ -29,12 +30,50 @@ class Growth:
         raw = load_symbols(os.path.join(casm_dir, "2simulation.xlsm"),
                            "INDEX!A3", wanted=set(_GR_SYMBOLS))
         self.raw = raw
-        self.sim = sim
+        self.sim = str(sim).strip().upper()
+        available_sims = {
+            str(key[-2]).strip().upper()
+            for sym in _GR_SYMBOLS for key in raw[sym]
+            if len(key) >= 2
+        }
+        if self.sim not in available_sims:
+            raise ValueError(
+                f"unknown simulation {self.sim!r}; expected one of "
+                f"{sorted(available_sims)}"
+            )
         for sym, kv in (overrides or {}).items():
+            sym = str(sym).strip().upper()
+            if sym not in _OVERRIDABLE:
+                raise ValueError(f"unsupported growth override symbol: {sym}")
             tab = raw[sym]
-            for key, val in kv.items():
-                key = tuple(str(k).upper() for k in key)
-                tab[key[:-1] + (sim, key[-1])] = float(val)
+            key_lengths = {len(k) for k in tab}
+            if len(key_lengths) != 1:
+                raise ValueError(f"cannot infer dimensions for growth symbol {sym}")
+            expected = key_lengths.pop() - 1  # caller omits the SIM dimension
+            valid_domain = {
+                tuple(str(k).strip().upper() for k in key[:-2] + key[-1:])
+                for key in tab
+            }
+            for input_key, val in kv.items():
+                parts = input_key if isinstance(input_key, (tuple, list)) else (input_key,)
+                norm_key = tuple(str(k).strip().upper() for k in parts)
+                if len(norm_key) != expected:
+                    raise ValueError(
+                        f"{sym} override key {input_key!r} has {len(norm_key)} "
+                        f"dimensions; expected {expected} (excluding SIM)"
+                    )
+                if norm_key not in valid_domain:
+                    raise ValueError(
+                        f"{sym} override key {input_key!r} is outside the "
+                        "commodity/time domain in 2simulation.xlsm"
+                    )
+                rate = float(val)
+                if not np.isfinite(rate) or rate <= -100.0:
+                    raise ValueError(
+                        f"{sym} override {input_key!r} must be finite and greater "
+                        f"than -100 percent, got {rate!r}"
+                    )
+                tab[norm_key[:-1] + (self.sim, norm_key[-1])] = rate
 
     def g(self, sym, *pre):
         """growth-rate lookup: g('AYGR0', c)(t) -> rate (already /100)."""

@@ -124,7 +124,7 @@ class Data:
         for r in self.R:
             tbl = self.m0.get(r)
             if tbl is None:
-                continue
+                raise KeyError(f"world-data table missing for region {r}")
             ci = self.ri[r]
             for (com, yr, v), val in tbl.items():
                 key = (_up(v), yr)
@@ -195,6 +195,21 @@ class Data:
 
         # world-balance check (GAMS asserts ~1e-8 after rebalancing)
         self.world_imbalance = np.abs(EXP.sum(axis=1) - IMP.sum(axis=1))
+        account_error = PRD + BEG + IMP - CON - END - EXP
+        for name, values in self.q0.items():
+            if not np.isfinite(values).all():
+                raise ValueError(f"non-finite base data in {name}")
+            if values.min() < -1e-9:
+                raise ValueError(f"negative base data in {name}: {values.min()}")
+        if self.world_imbalance.max() > 1e-8:
+            raise ValueError("world trade does not balance after ROW closure")
+        max_account_error = float(np.max(np.abs(account_error)))
+        if max_account_error > 1e-8:
+            i, r = np.unravel_index(np.argmax(np.abs(account_error)),
+                                    account_error.shape)
+            raise ValueError(
+                "base material-balance identity does not close: "
+                f"{self.I[i]}/{self.R[r]} error={account_error[i, r]:.6g}")
 
     # ------------------------------------------------------------------
     def summary(self):
@@ -213,8 +228,6 @@ class Data:
 
 
 if __name__ == "__main__":
-    import warnings
-    warnings.filterwarnings("ignore")
     dirp = os.environ.get(
         "SILK_DIR", "/root/data/CASM/SILK Model/baseline/2027")
     Data(dirp).summary()
