@@ -1,8 +1,17 @@
 # -*- coding: utf-8 -*-
-"""run_valuechain — 跑全套价值链核算, 输出 output/*.csv + 价值链核算报告.md"""
-import os, csv
+"""Run the value-chain accounts and write output/*.csv."""
+import argparse
+import csv
+import numbers
+import os
+import tempfile
+
 import numpy as np
-import valuechain as vc
+
+if __package__:
+    from . import valuechain as vc
+else:
+    import valuechain as vc
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'output')
 os.makedirs(OUT, exist_ok=True)
@@ -12,96 +21,132 @@ def wcsv(name, rows, fields=None):
     if not rows:
         return
     fields = fields or list(rows[0].keys())
-    with open(os.path.join(OUT, name), 'w', newline='', encoding='utf-8-sig') as f:
-        w = csv.DictWriter(f, fieldnames=fields, extrasaction='ignore')
-        w.writeheader()
-        w.writerows(rows)
+    for row_no, row in enumerate(rows, start=1):
+        for field in fields:
+            value = row.get(field)
+            if isinstance(value, numbers.Real) and not np.isfinite(value):
+                raise ValueError(
+                    f'{name} row {row_no} field {field} is non-finite: {value}'
+                )
+    target = os.path.join(OUT, name)
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            'w', dir=OUT, prefix=f'.{name}.', suffix='.tmp', delete=False,
+            newline='', encoding='utf-8-sig'
+        ) as handle:
+            tmp_name = handle.name
+            writer = csv.DictWriter(
+                handle, fieldnames=fields, extrasaction='ignore',
+                lineterminator='\n'
+            )
+            writer.writeheader()
+            writer.writerows(rows)
+        os.replace(tmp_name, target)
+    except Exception:
+        if tmp_name and os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
     print('->', name, len(rows), '行')
 
 
-def main():
+def main(allow_partial=False):
     layer = vc.load_layer()
     io = layer['io']
     print('B层部门数:', io.n)
 
-    # 1. food dollar(宽口径含酒饮茶 + 窄口径)
     fd = vc.food_dollar(layer)
     fdn = vc.food_dollar(layer, narrow=True)
     rows = []
-    for scope, d in (('宽口径(含酒饮茶)', fd), ('窄口径(不含酒饮茶)', fdn)):
+    for scope, data in (('宽口径(含酒饮茶)', fd), ('窄口径(不含酒饮茶)', fdn)):
         for tag in ('FAH', 'FAFH', 'ALL'):
-            for st, v in d[tag]['shares'].items():
-                rows.append({'口径': scope, '篮子': tag, '环节': st, '份额': round(v, 5),
-                             '支出_万亿': round(d[tag]['E_万亿'], 3)})
+            for stage, value in data[tag]['shares'].items():
+                rows.append({
+                    '口径': scope, '篮子': tag, '环节': stage,
+                    '份额': round(value, 5),
+                    '支出_万亿': round(data[tag]['E_万亿'], 3),
+                })
     wcsv('food_dollar.csv', rows)
 
-    # 2. 分品种画像(富民系数与就业已由底座升级: 普查分部门城乡份额+λ校准,
-    #    普查96大类就业结构; 见 satellite.urban_rural_shares / census_emp)
-    prof = vc.commodity_profiles(layer)
-    for r in prof:
-        for k, v in list(r.items()):
-            if isinstance(v, float):
-                r[k] = round(v, 5)
-    wcsv('commodity_chains.csv', prof)
+    profiles = vc.commodity_profiles(layer)
+    for row in profiles:
+        for key, value in list(row.items()):
+            if isinstance(value, float):
+                row[key] = round(value, 5)
+    wcsv('commodity_chains.csv', profiles)
 
-    # 3. 消费端农户份额: v1整体加价率 + v2分品类加价率
-    fsp, mrate = vc.farm_share_by_product(layer)
-    for r in fsp:
-        r['生产者价格口径'] = round(r['生产者价格口径'], 5)
-        r['消费者价格口径(近似)'] = round(r['消费者价格口径(近似)'], 5)
-    wcsv('farm_share_by_product.csv', fsp)
-    print('整体流通加价率 %.3f' % mrate)
-    fsp2, mk = vc.farm_share_v2(layer)
-    for r in fsp2:
-        for k in ('生产者价格口径', '加价率', '消费者价格口径'):
-            r[k] = round(r[k], 5)
-    wcsv('farm_share_by_product_v2.csv', fsp2)
-    print('分品类加价率: 原始价格对', {k: round(v, 3) for k, v in mk['raw_pairs'].items()},
-          'beta=%.3f' % mk['beta'])
+    shares, margin_rate = vc.farm_share_by_product(layer)
+    for row in shares:
+        row['生产者价格口径'] = round(row['生产者价格口径'], 5)
+        row['消费者价格口径(近似)'] = round(row['消费者价格口径(近似)'], 5)
+    wcsv('farm_share_by_product.csv', shares)
+    print('整体流通加价率 %.3f' % margin_rate)
 
-    # 3c. v1.2主口径: SUT官方加价结构
-    fsp3, om = vc.farm_share_v3(layer)
-    for r in fsp3:
-        for k in ('生产者价格口径', '加价率(官方结构×κ)', '消费者价格口径'):
-            r[k] = round(r[k], 5)
-    wcsv('farm_share_by_product_v3.csv', fsp3)
-    print('SUT官方相对加价率', {k: round(v, 3) for k, v in om['rel'].items()},
-          'κ=%.3f' % om['kappa'])
+    shares2, market = vc.farm_share_v2(layer)
+    for row in shares2:
+        for key in ('生产者价格口径', '加价率', '消费者价格口径'):
+            row[key] = round(row[key], 5)
+    wcsv('farm_share_by_product_v2.csv', shares2)
+    print('分品类加价率: 原始价格对',
+          {k: round(v, 3) for k, v in market['raw_pairs'].items()},
+          'beta=%.3f' % market['beta'])
 
-    # 3d. SAM4五等份富民系数
+    shares3, official = vc.farm_share_v3(layer)
+    for row in shares3:
+        for key in ('生产者价格口径', '加价率(官方结构×κ)', '消费者价格口径'):
+            row[key] = round(row[key], 5)
+    wcsv('farm_share_by_product_v3.csv', shares3)
+    print('SUT官方相对加价率',
+          {k: round(v, 3) for k, v in official['rel'].items()},
+          'κ=%.3f' % official['kappa'])
+
     try:
-        qm = vc.quintile_multipliers()
-        for r in qm:
-            for k, v in list(r.items()):
-                if isinstance(v, float):
-                    r[k] = round(v, 5)
-        wcsv('quintile_fumin.csv', qm)
-    except Exception as e:
-        print('五等份富民跳过:', e)
+        quintile = vc.quintile_multipliers()
+        for row in quintile:
+            for key, value in list(row.items()):
+                if isinstance(value, float):
+                    row[key] = round(value, 5)
+        wcsv('quintile_fumin.csv', quintile)
+    except Exception as exc:
+        if not allow_partial:
+            raise
+        print('五等份富民跳过:', exc)
 
-    # 3b. 宏微观对账
-    rec = vc.reconciliation(layer)
-    wcsv('reconciliation.csv', [{k: (round(v, 4) if isinstance(v, float) else v)
-                                 for k, v in rec.items()}])
-    print('对账:', {k: (round(v, 3) if isinstance(v, float) else v)
-                    for k, v in rec.items() if k != '说明'})
+    reconciliation = vc.reconciliation(layer)
+    wcsv('reconciliation.csv', [{
+        key: round(value, 4) if isinstance(value, float) else value
+        for key, value in reconciliation.items()
+    }])
+    print('对账:', {
+        key: round(value, 3) if isinstance(value, float) else value
+        for key, value in reconciliation.items() if key != '说明'
+    })
 
-    # 4. 组间对比
-    gc = vc.group_compare(prof)
-    for r in gc:
-        for k, v in list(r.items()):
-            if isinstance(v, float):
-                r[k] = round(v, 5)
-    wcsv('group_compare.csv', gc)
+    groups = vc.group_compare(profiles)
+    for row in groups:
+        for key, value in list(row.items()):
+            if isinstance(value, float):
+                row[key] = round(value, 5)
+    wcsv('group_compare.csv', groups)
 
-    # 5. AFS 账户摘要(直接复用 afs 模块)
     try:
         print(layer['afs'].report())
-    except Exception as e:
-        print('AFS报告跳过:', e)
+    except Exception as exc:
+        if not allow_partial:
+            raise
+        print('AFS报告跳过:', exc)
 
-    return {'fd': fd, 'fdn': fdn, 'prof': prof, 'fsp': fsp, 'mrate': mrate, 'gc': gc}
+    return {
+        'fd': fd, 'fdn': fdn, 'prof': profiles, 'fsp': shares,
+        'mrate': margin_rate, 'gc': groups,
+    }
 
 
 if __name__ == '__main__':
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        '--allow-partial', action='store_true',
+        help='write available outputs even if quintile or AFS diagnostics fail',
+    )
+    args = parser.parse_args()
+    main(allow_partial=args.allow_partial)

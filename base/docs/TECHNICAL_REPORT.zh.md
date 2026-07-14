@@ -6,9 +6,9 @@
 
 ## 1. 背景与目标
 
-CASM（China Agricultural Sector Model，中国农业产业模型）是一个**递归动态、局部均衡、可贸易**的中国农业部门模型。原版用 GAMS 编写（`CASM20260514`，v2.2.8），以 PATH 求解混合互补问题（MCP）：基年 2025，逐年递归投影 2026–2035，覆盖 15 类农产品的生产、需求、贸易与价格。
+CASM（China Agricultural Sector Model，中国农业产业模型）是一个**递归动态、局部均衡、可贸易**的中国农业部门模型。原版用 GAMS 编写（`CASM20260514`，v2.2.8），以 PATH 求解混合互补问题（MCP）：基年 2025，逐年递归投影 2026–2035。工作簿含 47 个商品标签，其中 29 个进入市场出清，含 15 个有面积方程的作物。
 
-本模块 `base/` 是该 GAMS 版本的 **Python 逐行转写**，也是整个 `casm_py` 仓库的**权威基准**——其余所有模块（`base_land/` 国家总耕地约束、`grid/` 网格化土地竞争、`casm_prov/` 省级模型、`casm-world` 联合模型等）都在 `base/` 之上扩展。因此本报告是 CASM Python 家族的**规范参考**。
+本模块 `base/` 是该 GAMS 版本的 **Python 方程一致转写**，也是整个 `casm_py` 仓库的**权威基准**——其余所有模块（`base_land/` 国家总播种面积约束、`grid/` 网格化土地竞争、`casm_prov/` 省级模型、`casm-world` 联合模型等）都在 `base/` 之上扩展。因此本报告是 CASM Python 家族的**规范参考**。
 
 目标只有一条，且已达成：
 
@@ -42,7 +42,7 @@ EST0('COTT',T) = SUGA0('ENDSTK',T)
 YC0('SUGB')    = QX0('SUGC') / AC0('SUGB')
 ```
 
-前者把棉花期末库存赋成甘蔗糖的期末库存，后者用甜菜糖（SUGC）的产量除以糖料（SUGB）面积得到 SUGB 单产。两者在 GAMS 里就是这么写的，Python 忠实照搬以确保数值一致。
+前者把糖（`SUGA`）的期末库存观测写到棉花（`COTT`），后者用甘蔗（`SUGC`）产量除以甜菜（`SUGB`）面积计算甜菜单产。两者在 GAMS 里就是这么写的，Python 忠实照搬以确保数值一致。
 
 ---
 
@@ -109,7 +109,7 @@ $$
 - 饲用需求只出现在 `CFEED` 品种、压榨需求只出现在油籽；
 - 凡价格为零（`~PXFREE`）的品种，任何弹性都不得指向它。
 
-这些断言在导入期就会失败报警，等于把"GAMS↔Python 结构对齐"做成了运行时检查。
+这些断言在构造 `Model` 时执行，等于把"GAMS↔Python 结构对齐"做成了显式运行时检查。
 
 ---
 
@@ -120,10 +120,10 @@ GAMS 用 **PATH** 求解上述 MCP。Python 版不复刻 PATH，而是利用第 
 **残差构造**：未知量在对数价格空间 `z=[log PX, QM, QE]` 中求解（保证价格恒正）。市场出清残差直接是 `(QX+QM−QE−QDT)/scale_q`；两个互补条件用 Fischer–Burmeister 函数光滑化：
 
 $$
-\phi(a,b) = \sqrt{a^2+b^2+\varepsilon} - a - b, \qquad \phi(a,b)=0 \iff a\ge 0,\ b\ge 0,\ ab=0
+\phi_\varepsilon(a,b) = \sqrt{a^2+b^2+\varepsilon} - a - b
 $$
 
-分别以 `(QM, 进口平价 gap)` 和 `(QE, 出口平价 gap)` 作为 `(a,b)`，把 KKT 互补条件转成一组光滑等式。残差按 `scale_q/scale_p` 做纯粹的量纲缩放（不改变解）。
+分别以 `(QM, 进口平价 gap)` 和 `(QE, 出口平价 gap)` 作为 `(a,b)`。未平滑形式（`ε=0`）与非负和互补条件严格等价；代码取 `ε=1e-24`，实际求解的是数值上可忽略的平滑近似（`ab≈ε/2`），并非声称机器精度下完全相等。残差按 `scale_q/scale_p` 做量纲缩放。
 
 **牛顿迭代**：数值 Jacobian（前向差分，步长 `1e-7·max(1,|z_j|)`）+ 线搜索（Armijo 型，兼顾残差 2-范数下降或无穷范数下降），并对对数价格步长做上限 `2.0` 的截断以防跳出。收敛判据 `|F|_∞ < 1e-10`，若最终 `|F|>1e-7` 则抛错。
 
@@ -163,9 +163,11 @@ d, cal, m, res = run_base(CASM_DIR, growth_overrides=overrides)
 | `POPHGR0` | 人口增长率 | H×T |
 | `INCPCGR0` | 人均收入增长率 | H×T |
 | `GDPGR0` | GDP 增长率 | T |
-| `EXCHGR0` | 汇率增长率 | T |
+| `EXCHGR0` | 汇率增长率 | BVAR×T（通常键为 `("USD", year)`）|
 
 **递归机制**：`Growth` 类载入 `2SIMULATION.XLSM` 的增长率表，`overrides` 在载入后就地改写对应单元格——与 `SIM1.GMS` 修改 BASE 假设的做法逐字对应。投影循环 `for t in TC`（2026–2035）中，每个外生参数由上一年值乘 `(1+增长率)` 递推，再解当年 MCP。
+
+覆盖接口会校验情景名、符号、键维度，以及商品/年份是否真实存在于 `2SIMULATION.XLSM`；因此拼错的键不会被插入后再由投影循环静默忽略。接口还会拒绝非有限值和 `<= -100%` 的增长率，避免递推的正水平变成零或负数。`MMGR0` 虽被源 GAMS 载入，但 `BASE.GMS` 从未实际应用，因此接口会明确拒绝，而不是静默接受一个无效覆盖。
 
 **返回值**：`run_base` 返回 `(d, cal, m, res)`，其中 `res[name][t]` 存有全部逐年变量（`QX, AC, YC, QM, QE, QDF, QDFH, QDFHPC, QDL, QDS, QDP, QDC, QDO, QDW, STV, QDT, PX, PD, QDFPC` 及 `POPH/INCPC/GDPT`）。`casm.output.Output(...).all_sheets()` 可把任意一次运行整理成与 `3RESULTCOM` 相同的结果表 DataFrame 字典——这正是后续 Web 前端所需的接口。
 
@@ -179,13 +181,13 @@ d, cal, m, res = run_base(CASM_DIR, growth_overrides=overrides)
 
 **求解层（11 次 MCP 求解）**：基年 2025 + 投影 2026–2035 共 **11 次求解全部收敛**，每年 `|F|<1e-10`；GAMS 侧 `CASM.lst` 同样是 11 次 `MODEL STATUS 1 Optimal`，逐年一一对应。
 
-**结果层（compare.py 逐格比对）**：`compare.py` 对 `3RESULTCOM.XLSX` 的 **55 张结果表逐单元格比对**，**8798 个单元格全部一致**，最大偏差 **1.7e-07**（= 求解器收敛容差量级，非模型误差）。
+**结果层（compare.py 逐格比对）**：`compare.py` 对 `3RESULTCOM.XLSX` 的 **53 张结果表逐单元格比对**，**8798 个参考单元格全部一致**，最大偏差 **1.74e-07**（= 求解器收敛容差量级，非模型误差）。参考单元格缺失、结果非有限、参考总数变化或数值超差都会令命令以非零状态退出。
 
 | 层次 | 检查对象 | 结果 |
 |---|---|---|
 | 数据 | QBA10 平衡检查 | 与 GAMS 一致（POTA −14.7，其余 ~1e-12）|
 | 求解 | 11 次 MCP（2025 + 2026–2035）| 全收敛，`|F|<1e-10`；GAMS 11× Optimal |
-| 结果 | 55 张表 / 8798 格 | 全部一致，最大偏差 1.7e-07 |
+| 结果 | 53 张表 / 8798 格 | 全部一致，最大偏差 1.74e-07 |
 
 ---
 
@@ -194,7 +196,7 @@ d, cal, m, res = run_base(CASM_DIR, growth_overrides=overrides)
 - **`base/` 有意只做忠实转写**：不含土地总量约束、空间竞争、省级分解等 GAMS 里没有的机制。这是设计选择——保住与 GAMS 的逐格可对照性，把"更真实"的扩展交给下游模块。
 - **国家级、单区域**：全国一个市场，无省际差异、无省际运输。省级需求由 `casm_prov/` 满足。
 - **面积响应无地理落点**：面积由对数线性 EAP 响应给出，说不清扩张的土地来自哪里、挤掉了谁。空间竞争由 `grid/` 补上。
-- **无土地总量刚性**：各作物面积独立响应价格，总耕地不设上限。国家总耕地约束由 `base_land/` 补上。
+- **无总播种面积刚性**：各作物面积独立响应价格，总播种面积不设上限。国家总播种面积约束由 `base_land/` 补上。
 - **两处 GAMS 怪癖按原样保留**（§2 的 `EST0` / `YC0('SUGB')`）：是对 GAMS 行为的忠实复刻，若上游修正 GAMS，Python 侧需同步。
 - **世界价格外生**：`PWE/PWM` 按外生增长率演化，中国不影响世界价。世界侧内生化由 `casm-world` 联合模型补上。
 
@@ -202,7 +204,7 @@ d, cal, m, res = run_base(CASM_DIR, growth_overrides=overrides)
 
 | 模块 | 在 `base/` 之上补什么 |
 |---|---|
-| `base_land/` | 国家级总耕地约束（AGMEMOD 式 `ALIM⊥PLAND`）|
+| `base_land/` | 国家级总播种面积约束（AGMEMOD 启发的 `ALIM⊥PLAND`）|
 | `grid/` | 四大作物 5 弧分网格空间土地竞争（SPAM+GAEZ）|
 | `casm_prov/` | 31 省分解，三级省↔国↔世界联立 |
 | `casm-world` | PEATSim 世界模型联合，世界价内生 |
@@ -227,4 +229,4 @@ d, cal, m, res = run_base(CASM_DIR, growth_overrides=overrides)
 
 **依赖**：`numpy pandas openpyxl`（Python ≥3.10）。GAMS 数据目录默认 `/root/data/CASM/CASM20260514`，可用环境变量 `CASM_DIR` 覆盖。**无需安装 GAMS**。
 
-**相关模块**：`base_land/`（国家总耕地约束）· `grid/`（网格化土地竞争）· `casm_prov/`（省级 CASM）· `casm-world`（中国+世界联合模型）——均以本模块 `base/` 为基准。
+**相关模块**：`base_land/`（国家总播种面积约束）· `grid/`（网格化土地竞争）· `casm_prov/`（省级 CASM）· `casm-world`（中国+世界联合模型）——均以本模块 `base/` 为基准。

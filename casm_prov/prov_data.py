@@ -2,8 +2,8 @@
 provincial shares).
 
 Correctness rule (the "中国净贸易口径必须正确" requirement): the **national
-CASM base is authoritative**.  For every commodity and every balance component
-we distribute the national CASM 2023 total across provinces using that
+CASM computational base (2025) is authoritative**.  For every commodity and
+every balance component we distribute that total across provinces using each
 province's share observed in the balance workbooks, so
 
     Σ_p  (base component)_p  ==  national CASM component      (exactly)
@@ -21,28 +21,25 @@ use the province's normalised grain-production share.  Whenever a component has
 no provincial values at all, the grain share is used — either way the shares
 sum to 1, so national reproduction holds.
 
-The interprovincial net transfer 净调运 stays the endogenous residual of the
-regional solve (prov_model.py); base year 2023 sits in the engine base slots
-with 2023/2024 held flat, national growth then drives 2026-2035.
+The provincial workbooks supply 2023 spatial shares, not a separate national
+control total.  Those shares are applied to CASM's ``TBASE='2025'`` slot, with
+the history slots held flat and national growth driving 2026-2035.
 """
 
 from __future__ import annotations
 
 import copy
-import sys
 
 import numpy as np
 
-CASM_PY = "/root/data/CASM/casm_python"
-if CASM_PY not in sys.path:
-    sys.path.insert(0, CASM_PY)
+from casm_prov.paths import BASE_PY, CASM_DIR, PROV_DIR, add_code_path
+
+add_code_path(BASE_PY)
 
 from casm.data import Data, TAH, TBASE            # noqa: E402
 from casm_prov.prov_reader import (read_province, province_files,  # noqa: E402
                                    SHEET_MAP)
 from casm_prov import transport as _tr            # noqa: E402
-
-CASM_DIR = "/root/data/CASM/CASM20260514"
 
 _NAT = None
 _SHARES = None
@@ -63,7 +60,7 @@ _QCOMPS = list(_SYM_BASIS) + ["QDP0", "QDC0"]
 def national_data():
     global _NAT
     if _NAT is None:
-        _NAT = Data(CASM_DIR)
+        _NAT = Data(str(CASM_DIR))
     return _NAT
 
 
@@ -86,8 +83,24 @@ def _province_shares():
                 provval[(name, c, b)] = v
                 totals[(c, b)] = totals.get((c, b), 0.0) + v
 
-    gsum = sum((raw[name]["grain_share"] or 0.0) for name in names) or 1.0
-    gshare = {name: (raw[name]["grain_share"] or 0.0) / gsum for name in names}
+    if not names:
+        raise FileNotFoundError(f"no provincial workbooks found under {PROV_DIR}")
+
+    grain = np.array([raw[name]["grain_share"] or 0.0 for name in names], dtype=float)
+    if not np.isfinite(grain).all() or (grain < 0).any():
+        raise ValueError("provincial grain shares must be finite and non-negative")
+    if grain.sum() > 0:
+        grain /= grain.sum()
+    else:
+        grain[:] = 1.0 / len(names)
+    gshare = dict(zip(names, grain))
+
+    populations = np.array([raw[name]["pop"] or 0.0 for name in names], dtype=float)
+    if not np.isfinite(populations).all() or (populations <= 0).any():
+        bad = [name for name, pop in zip(names, populations) if not np.isfinite(pop) or pop <= 0]
+        raise ValueError(f"missing or invalid provincial population: {bad}")
+    populations /= populations.sum()
+    pop_share = dict(zip(names, populations))
 
     def share(name, c, basis):
         tot = totals.get((c, basis), 0.0)
@@ -95,7 +108,8 @@ def _province_shares():
             return provval.get((name, c, basis), 0.0) / tot
         return gshare[name]                       # no provincial signal -> grain share
 
-    _SHARES = dict(names=names, raw=raw, share=share, gshare=gshare)
+    _SHARES = dict(names=names, raw=raw, share=share, gshare=gshare,
+                   pop_share=pop_share)
     return _SHARES
 
 
@@ -107,7 +121,9 @@ def build_province_data(path, prov_name=""):
     ps = _province_shares()
     share, gshare = ps["share"], ps["gshare"]
     name = prov_name
-    theta_pop = ps["raw"][name]["pop"] / ps["raw"][name]["nat_pop"]
+    if name not in ps["raw"]:
+        raise KeyError(f"unknown province {name!r}")
+    theta_pop = ps["pop_share"][name]
 
     # national household split of each commodity's food demand
     hh_share = {}
@@ -146,8 +162,13 @@ def build_province_data(path, prov_name=""):
         d.POPH0.loc[h, :] = nat.POPH0.loc[h, :] * theta_pop
     d.GDPT0 = nat.GDPT0 * theta_pop
 
+    # Rebuild the provincial accounting totals before using them below.
+    _recompute_base(d, tb)
+
     # ---- transport wedge: local price = national hub price ± freight -------
-    # sign +1 for a structural net importer (QDT>QX), −1 for a net exporter;
+    # Prefer the workbook's observed domestic net-flow direction.  If it is
+    # absent/zero, use the calibrated accounting residual that removes the
+    # province's allocated international imports and exports.
     # calibrating at the local price keeps base reproduction while giving each
     # province a differentiated price response.  Stored on d.price_wedge (元/吨,
     # aligned to C) so the regional solver perturbs the hub price per province.
@@ -156,7 +177,13 @@ def build_province_data(path, prov_name=""):
         p_hub = nat.PX0.loc[c, tb]
         if p_hub <= 0:
             continue
-        sign = 1.0 if (d.QDT0.loc[c, tb] > d.QX0.loc[c, tb]) else -1.0
+        reported_nrt = float(d.NRT0.get(c, 0.0))
+        accounting_nrt = (d.QDT0.loc[c, tb] + d.QE0.loc[c, tb]
+                          - d.QX0.loc[c, tb] - d.QM0.loc[c, tb])
+        signal = reported_nrt if abs(reported_nrt) > 1e-12 else accounting_nrt
+        sign = float(np.sign(signal))
+        if sign == 0.0:
+            continue
         w = sign * _tr.freight(c, name)
         cap = _tr.WEDGE_CAP * p_hub
         wedge[i] = float(np.clip(w, -cap, cap))
@@ -169,8 +196,6 @@ def build_province_data(path, prov_name=""):
         if t != tb:
             d.PX0[t] = d.PX0[tb]
             d.PD0[t] = d.PD0[tb]
-
-    _recompute_base(d, tb)
 
     # hold the base flat across the history slots 2023/2024
     for sym in _QCOMPS + ["YC0"]:

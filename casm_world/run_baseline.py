@@ -7,9 +7,7 @@ Outputs (in ./output/):
 
 import os
 import csv
-import warnings
-
-warnings.filterwarnings("ignore")
+import math
 
 from cw.simulate import run_baseline
 
@@ -28,15 +26,19 @@ def main():
     # loop left the model pointing at the final projection year)
     m.set_year(d.base)
     rep, _ = m.benchmark()
-    with open(os.path.join(OUT, "casm_world_benchmark.txt"), "w") as fh:
+    with open(os.path.join(OUT, "casm_world_benchmark.txt"), "w",
+              encoding="utf-8") as fh:
         fh.write("CASM-World 2023 benchmark replication — max abs deviation:\n")
         for k, v in rep.items():
             fh.write(f"  {k:14s} {v:.3e}\n")
+    if not rep or not all(math.isfinite(v) for v in rep.values()) \
+            or max(rep.values()) > 1e-7:
+        raise RuntimeError(f"CASM-World benchmark replication failed: {rep}")
 
     # long-format results
     inv = {v: k for k, v in d.ii.items()}
     path = os.path.join(OUT, "casm_world_results_long.csv")
-    with open(path, "w", newline="") as fh:
+    with open(path, "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
         w.writerow(["commodity", "region", "year", "variable", "value"])
         for year, v in res.items():

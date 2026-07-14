@@ -81,7 +81,7 @@ def main():
         pn = g.prov_names
         for k in range(g.L.size):
             pid = int(g.prov_id[k]) if g.prov_id is not None else 0
-            prov = pn[pid - 1] if (pn and 1 <= pid <= len(pn)) else ""
+            prov = pn[pid - 1] if (pn and 1 <= pid <= len(pn)) else "UNASSIGNED"
             row = [f"{g.lon[k]:.4f}", f"{g.lat[k]:.4f}", prov]
             for j in range(len(GRIDDED)):
                 row += [f"{aG[k, j]:.4f}", f"{aS[k, j]:.4f}",
@@ -94,11 +94,14 @@ def main():
     prov_rows = []
     if g.prov_id is not None:
         pn = g.prov_names
-        for pid in range(1, len(pn) + 1):
+        provinces = [(pid, pn[pid - 1]) for pid in range(1, len(pn) + 1)]
+        if (g.prov_id == 0).any():
+            provinces.append((0, "UNASSIGNED"))
+        for pid, name in provinces:
             sel = g.prov_id == pid
             if not sel.any():
                 continue
-            rec = {"prov": pn[pid - 1]}
+            rec = {"prov": name}
             for j, c in enumerate(GRIDDED):
                 rec[c + "_grid"] = aG[sel, j].sum()
                 rec[c + "_d"] = (aS[sel, j] - aG[sel, j]).sum()

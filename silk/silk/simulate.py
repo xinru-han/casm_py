@@ -9,13 +9,11 @@ Solves the world-price MCP year by year for 2024–2035.  Each year:
   * the world market clears (``Model.solve_world``) and results are stored.
 
 The multiplicative intercepts are calibrated once at the base year and hold
-fixed; because they embed the 2022->2023 ratio in the lag terms, the baseline
-carries that one-year growth forward as a trend (GAMS behavior).
+fixed.  Lagged levels create partial-adjustment persistence; they do not repeat
+the full 2022->2023 growth rate mechanically in every projection year.
 """
 
 from __future__ import annotations
-
-import numpy as np
 
 from silk.data import Data
 from silk.calib import Calibration
@@ -60,8 +58,6 @@ def _lag_from(v, m):
 
 if __name__ == "__main__":
     import os
-    import warnings
-    warnings.filterwarnings("ignore")
     dirp = os.environ.get("SILK_DIR", "/root/data/CASM/SILK Model/baseline/2027")
     d, c, m, res = run_baseline(dirp, progress=print)
     print("\nSILK baseline solved for", len(res) - 1, "projection years.")

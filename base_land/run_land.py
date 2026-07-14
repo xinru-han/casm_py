@@ -3,12 +3,13 @@
 Two runs are compared:
   BASE   no land constraint (identical to base/)
   LAND   total sown area capped at the base-year (2025) total for every
-         projection year ("耕地红线" scenario) -- override with --alim
+         projection year (constant sown-area-cap scenario) -- override with
+         --alim.  This is not a physical-cropland/legal red-line measure.
 
 Outputs
 -------
 output/land_results.csv     per-year totals: baseline TAC, ALIM, constrained
-                            TAC, shadow rent PLAND
+                            TAC, scarcity/rent index PLAND
 output/land_by_crop.csv     per-crop sown area and producer price, both runs
 """
 
@@ -78,7 +79,7 @@ def main():
     print(f"\nbase-year (2025) total sown area: {float(d.TAC0[TBASE]):.1f}")
     print(f"{tl} without constraint: {res0['TAC'][tl]:.1f}, "
           f"with constraint: {res1['TAC'][tl]:.1f}, "
-          f"shadow rent PLAND = {res1['PLAND'][tl]:.4f}")
+          f"scarcity/rent index PLAND = {res1['PLAND'][tl]:.4f}")
 
 
 if __name__ == "__main__":

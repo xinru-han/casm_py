@@ -19,20 +19,20 @@ across the columns and a hierarchical row layout, e.g.
 
 We extract the base year (2023) column into the model's field vocabulary and
 map the Chinese sheet names onto CASM commodity codes.  Everything is returned
-in the balance-sheet's native units (万吨 for quantities, 千公顷 for area) —
-unit conversion to the model's parameters happens in prov_data.py, exactly as
-0DATA does for the national sheet.
+in the balance-sheet's native units (万吨 for quantities, 千公顷 for area).
+``prov_data.py`` uses these observations to form provincial shares and applies
+those shares to national CASM control totals already expressed in model units.
 """
 
 from __future__ import annotations
 
-import os
 import glob
 import re
+from pathlib import Path
 
 import openpyxl
 
-PROV_DIR = "/root/data/CASM/各省平衡表"
+from casm_prov.paths import PROV_DIR
 
 # Chinese sheet -> (CASM commodity code, kind).  kind decides how 加工消费量 is
 # routed (oilseed -> crush/QDC, else processing/QDP) and which fields exist.
@@ -83,8 +83,8 @@ BASE_YEAR = 2023
 def province_files():
     """[(order:int, name:str, path:str)] sorted by the leading file number."""
     out = []
-    for p in glob.glob(os.path.join(PROV_DIR, "*.xlsx")):
-        base = os.path.basename(p)
+    for p in glob.glob(str(PROV_DIR / "*.xlsx")):
+        base = Path(p).name
         m = re.match(r"(\d+)-(.+)\.xlsx$", base)
         if m:
             out.append((int(m.group(1)), m.group(2), p))

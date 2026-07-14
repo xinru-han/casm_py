@@ -8,7 +8,7 @@ GAMS 版 CASM(CASM20260514,v2.2.8)的 Python 转写。逐年递归求解
 ## 运行
 
 ```bash
-cd casm_python
+cd /root/data/CASM/casm_py/base
 python3 run_base.py        # 求解 BASE 并输出结果(约 13 秒)
 python3 compare.py         # 与 GAMS 的 3RESULTCOM.XLSX 逐单元格比对
 ```
@@ -75,6 +75,10 @@ d, cal, m, res = run_base(CASM_DIR, growth_overrides=overrides)
 `IOSTVGR0`(库存率)、`PWMGR0`/`PWEGR0`(国际价格)、
 `POPHGR0`/`INCPCGR0`/`GDPGR0`/`EXCHGR0`(宏观)。
 
+覆盖接口会校验情景名、符号、键维度以及商品/年份是否真实存在于
+`2SIMULATION.XLSM`，并拒绝非有限值和 `<= -100%` 的增长率。
+`MMGR0` 虽由原 GAMS 载入，但 `BASE.GMS` 从未应用，故不允许作为有效覆盖项。
+
 `run_base` 返回的 `res` 里有全部逐年变量(QX、AC、YC、QM、QE、QDF、
 QDL、QDP、QDC、QDT、PX、PD……),`casm.output.Output` 可把任意一次
 运行整理成与 3RESULTCOM 相同的结果表——后续做网站时,前端只需要
@@ -85,4 +89,5 @@ QDL、QDP、QDC、QDT、PX、PD……),`casm.output.Output` 可把任意一次
 - `0DATA` 层:QBA10 平衡检查与 GAMS 完全一致(POTA −14.7,其余 ~1e-12);
 - 求解层:11 次求解(2025 基期 + 2026–2035)全部收敛,GAMS 侧 `CASM.lst`
   同样为 11 次 `MODEL STATUS 1 Optimal`;
-- 结果层:`compare.py` 对 55 张结果表逐单元格比对,全部一致。
+- 结果层:`compare.py` 对 53 张结果表的 8798 个参考单元格逐格比对,全部一致；
+  数值差异、缺失单元格、非有限值或参考总数变化都会返回非零退出码。

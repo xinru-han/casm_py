@@ -81,6 +81,9 @@ class Workbook:
             self._sheets[key] = Sheet(self._wb[self._titlemap[key]])
         return self._sheets[key]
 
+    def close(self):
+        self._wb.close()
+
 
 def read_dset(wb: Workbook, ref):
     """Domain set: one column of labels starting at the anchor cell."""
@@ -199,14 +202,21 @@ def read_index(wb: Workbook, ref):
 def load_symbols(path, index_ref, wanted=None):
     """Load all (or `wanted`) symbols of a workbook according to its INDEX."""
     wb = Workbook(path)
-    out = {}
-    for kind, sym, rng, rdim, cdim in read_index(wb, index_ref):
-        if wanted is not None and sym not in wanted:
-            continue
-        if kind == "DSET":
-            out[sym] = read_dset(wb, rng)
-        elif kind == "SET":
-            out[sym] = read_set(wb, rng, int(rdim or 1))
-        else:
-            out[sym] = read_par(wb, rng, rdim, cdim)
-    return out
+    try:
+        out = {}
+        for kind, sym, rng, rdim, cdim in read_index(wb, index_ref):
+            if wanted is not None and sym not in wanted:
+                continue
+            if kind == "DSET":
+                out[sym] = read_dset(wb, rng)
+            elif kind == "SET":
+                out[sym] = read_set(wb, rng, int(rdim or 1))
+            else:
+                out[sym] = read_par(wb, rng, rdim, cdim)
+        if wanted is not None:
+            missing = set(wanted) - set(out)
+            if missing:
+                raise KeyError(f"symbols missing from {path}: {sorted(missing)}")
+        return out
+    finally:
+        wb.close()

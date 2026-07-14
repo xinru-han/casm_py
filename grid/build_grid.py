@@ -1,4 +1,4 @@
-"""Build the China 5-arcmin crop-competition grid from SPAM2010 + GAEZ v4.
+"""Build the China 5-arcmin crop-competition grid from SPAM + GAEZ v4.
 
 For the four gridded crops (rice, wheat, maize, soybean) each cropland
 cell gets:
@@ -61,7 +61,7 @@ def spam_path(code):
     """Locate a SPAM 'all-technology' physical-area tile for `code`,
     matching both the SPAM2020 (spam2020_V2r2_global_A_MAIZ_A.tif) and
     SPAM2010 (spam2010V2r0_global_A_MAIZ_A.tif) filename patterns."""
-    hits = glob.glob(os.path.join(SPAM_DIR, f"*_A_{code}_A.tif"))
+    hits = sorted(glob.glob(os.path.join(SPAM_DIR, f"*_A_{code}_A.tif")))
     if not hits:
         raise FileNotFoundError(f"{code} in {SPAM_DIR}")
     return hits[0]
@@ -78,6 +78,12 @@ def all_spam_codes():
 
 def read(path):
     with rasterio.open(path) as s:
+        expected_transform = from_origin(-180, 90, RES, RES)
+        if s.shape != (H, W) or s.crs is None or s.crs.to_epsg() != 4326 \
+                or not s.transform.almost_equals(expected_transform):
+            raise ValueError(
+                f"raster is not on the expected 5-arcmin global grid: {path}"
+            )
         a = s.read(1).astype(np.float64)
         nd = s.nodata
     if nd is not None:
@@ -87,7 +93,8 @@ def read(path):
 
 
 def china_mask():
-    d = json.load(open(COUNTRIES))
+    with open(COUNTRIES, encoding="utf-8") as f:
+        d = json.load(f)
     geom = [f["geometry"] for f in d["features"]
             if (f["properties"].get("NAME") or f["properties"].get("ADMIN"))
             == "China"][0]
@@ -100,7 +107,8 @@ def province_raster():
     """id raster of China provinces (0 = none) plus the id->name list."""
     if not os.path.exists(ADMIN1):
         return None, None
-    d = json.load(open(ADMIN1))
+    with open(ADMIN1, encoding="utf-8") as f:
+        d = json.load(f)
     ch = [f for f in d["features"]
           if (f["properties"].get("admin") or f["properties"].get("iso_a2"))
           in ("China", "CN")]
@@ -151,7 +159,7 @@ def main():
         out[f"yx_{c}"] = yx[sel]
         out[f"si_{c}"] = si[sel]
 
-    # full cropland extent (all SPAM crops in this release) for reporting
+    # All-SPAM-crop area within the selected four-crop cells, for reporting.
     total = np.zeros((H, W))
     for code in all_spam_codes():
         total += read(spam_path(code))
